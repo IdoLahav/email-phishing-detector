@@ -511,6 +511,7 @@ def test_suspicious_senders(sender, expected):
     '"PayPal" <service@paypal.com>', '"PayPal" <service@mail.paypal.com>', '"Google" <no-reply@youtube.com>',
     '"Dana Cohen" <dcohen@corp.com>', '"Support Team" <help@x.com>', '"דנה כהן" <d@x.com>',
     '"dana@corp.com" <dana@mail.corp.com>', '"Dana Cohen" <dana@gmail.com>', "a@x.com",
+    "dana@gmail.com <dana@gmail.com>", '"d@icloud.com" <d@icloud.com>',
 ])
 def test_ordinary_senders(sender):
     assert sender_ids(sender) == set()
@@ -542,14 +543,64 @@ def test_name_that_matches_only_the_links():
 
 
 @pytest.mark.parametrize("sender, name", [
-    (b"ceo@corp.com <a@evil.net>", "ceo@corp.com"),
-    (b"The CEO ceo@corp.com <a@evil.net>", "The CEO ceo@corp.com"),
-    (b"ceo@corp.com <a@evil.net> (office)", "ceo@corp.com"),
+    ("ceo@corp.com <a@evil.net>", "ceo@corp.com"),
+    ("The CEO ceo@corp.com <a@evil.net>", "The CEO ceo@corp.com"),
+    ("ceo@corp.com <a@evil.net> (a, b)", "ceo@corp.com (a, b)"),
+    ("Smith, ceo@corp.com <a@evil.net>", "Smith, ceo@corp.com"),
+    ("ceo@corp.com, CEO <a@evil.net>", "ceo@corp.com, CEO"),
+    ('ceo@corp.com "Boss" <a@evil.net>', "ceo@corp.com Boss"),
+    ('"Boss" ceo@corp.com <a@evil.net>', "Boss ceo@corp.com"),
+    ("<ceo@corp.com> <a@evil.net>", "<ceo@corp.com>"),
+    ("ceo@corp.com, a@evil.net", "ceo@corp.com,"),
+    ('"ceo@corp.com" <a@evil.net> ((x) <b@corp.com>)', "ceo@corp.com ((x) <b@corp.com>)"),
 ])
-def test_unquoted_address_in_the_name_does_not_hide_the_real_sender(sender, name):
-    e = parse_email(b"From: " + sender + b"\r\n\r\nhi")
+def test_other_address_in_the_sender_does_not_hide_the_real_one(sender, name):
+    e = parse_email(f"From: {sender}\r\n\r\nhi".encode())
     assert (e.sender_name, e.sender_address) == (name, "a@evil.net")
     assert "sender_name_has_other_address" in {signal.id for signal in check_sender(e)}
+
+
+@pytest.mark.parametrize("sender", [
+    "PayPal <a@paypa1.com.>", "PayPal Inc. [x] <a@paypa1.com>", "PayPal ( <a@paypa1.com>", '"PayPal <a@paypa1.com>',
+    "=?utf-8?b?UGF5UGFs?= x@evil.net <a@evil.net>", '"=?utf-8?b?UGF5UGFs?=" <a@evil.net>', "a@evil.net (PayPal)",
+    "service@paypal.com <a@evil.net>, x@y.com", "Pay_Pal <a@evil.net>", "P.a.y.P.a.l <a@evil.net>",
+    "מבנק לאומי <a@evil.net>",
+])
+def test_unusual_sender_forms_do_not_hide_an_impersonation(sender):
+    e = parse_email(f"From: {sender}\r\n\r\nhi".encode())
+    assert any(signal.key.startswith("org:") for signal in check_sender(e))
+
+
+def test_two_different_deceptions_in_the_sender_are_both_reported():
+    assert sender_ids('"ceo@corp.com" <a@paypa1.com>') == {"sender_impersonation", "sender_name_has_other_address"}
+    keys = {signal.key for signal in check_sender(parse_email(make_email('"service@paypal.com" <a@paypa1.com>')))}
+    assert keys == {"org:PayPal"}
+
+
+def test_second_address_in_the_name_is_checked_too():
+    assert "sender_name_has_other_address" in sender_ids('"a@evil.net for ceo@corp.com" <a@evil.net>')
+
+
+def test_every_reply_to_address_is_checked():
+    assert "sender_reply_to_differs" in sender_ids("a@x.com", reply_to="a@x.com, b@evil.net")
+    assert "sender_reply_to_differs" in sender_ids("a@x.com", reply_to="b@evil.net, a@x.com")
+
+
+@pytest.mark.parametrize("filler", [" " * 6000, ' x="' + "y" * 6000 + '";'])
+def test_long_header_does_not_hide_links_or_attachments(filler):
+    html = base64.b64encode(b'<a href="https://paypa1.com">x</a>')
+    raw = (b"From: a@x.com\r\nContent-Type: multipart/mixed;" + filler.encode() + b"boundary=B;" + filler.encode()
+           + b"\r\n\r\n--B\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n" + html
+           + b"\r\n--B\r\nContent-Disposition: attachment;" + filler.encode() + b"filename=evil.exe;" + filler.encode()
+           + b"\r\n\r\nhi\r\n--B--\r\n")
+    e = parse_email(raw)
+    assert "paypa1.com" in [link.host for link in e.links]
+    assert "evil.exe" in [attachment.filename for attachment in e.attachments]
+
+
+def test_huge_structure_header_is_refused():
+    with pytest.raises(InvalidEmail):
+        parse_email(b"From: a@x.com\r\nContent-Type: text/plain; x=" + b"(" * 1_000_000 + b"\r\n\r\nhi")
 
 
 def test_hebrew_headers_written_without_encoding_are_read():
@@ -611,7 +662,7 @@ def test_domain_age_is_read_and_remembered(rdap):
 
 
 @pytest.mark.parametrize("answer", [
-    TimeoutError(), OSError("no network"), b"not json", b"[]", b"{}", b'{"events": [{"eventAction": "registration"}]}',
+    TimeoutError(), RecursionError(), OSError("no network"), b"not json", b"[]", b"{}", b'{"events": [{"eventAction": "registration"}]}',
     b'{"events": [{"eventAction": "registration", "eventDate": "soon"}]}',
 ])
 def test_domain_age_is_unknown_without_a_good_answer(rdap, answer):
@@ -626,7 +677,7 @@ def test_failed_lookup_is_tried_again_next_time(rdap):
     assert domain_age_days("some.com") == 40
 
 
-@pytest.mark.parametrize("domain", ["evil.com/../x", "evil.com?x=1", "a b.com", "", "localhost", "a" * 300 + ".com"])
+@pytest.mark.parametrize("domain", ["evil.com/../x", "evil.com?x=1", "a b.com", "", "localhost", "a" * 300 + ".com", "10.0.0.12"])
 def test_invalid_domain_is_never_sent(rdap, domain):
     assert domain_age_days(domain) is None
     assert rdap.requests == []

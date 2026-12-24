@@ -22,7 +22,8 @@ URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
 # No working host name is this long, and Python gets very slow on a long one.
 MAX_HOST_LENGTH = 1000
-MAX_HEADER_LENGTH = 10_000
+MAX_SUBJECT_LENGTH = 10_000  # a longer one is shortened, because Python reads it slowly
+MAX_HEADER_LENGTH = 100_000  # an email with a longer header is refused
 # Characters that browsers skip in a host name although they are not format characters.
 SKIPPED_MARKS = {"\u034f", "\u180b", "\u180c", "\u180d", "\u180f",
                  *map(chr, range(0xfe00, 0xfe10)), *map(chr, range(0xe0100, 0xe01f0))}
@@ -75,8 +76,6 @@ FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.
 # Words that say nothing about who the sender is.
 GENERIC_WORDS = {"support", "team", "service", "info", "customer", "account", "security", "noreply"}
 EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
-# A sender such as: Name <a@evil.net>, where the name has no quotes.
-UNQUOTED_NAME = re.compile(r'([^<>,"]*)<([^<>@\s]+@[^<>@\s]+)>[^<>,]*')
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
@@ -155,8 +154,6 @@ class Email:
 
 def header_text(value: str) -> str:
     """Turn a header exactly as it was received into printable text."""
-    if len(value) > MAX_HEADER_LENGTH:  # Python is slow on a huge header. The address is at the end.
-        value = value[:MAX_HEADER_LENGTH // 2] + value[-MAX_HEADER_LENGTH // 2:]
     return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
@@ -166,6 +163,10 @@ class SafePolicy(email.policy.EmailPolicy):
     def header_fetch_parse(self, name, value):
         """Return the parsed header, or its plain text if Python fails to parse it."""
         text = header_text(value)
+        if name.lower() == "subject" and len(text) > MAX_SUBJECT_LENGTH:
+            text = text[:MAX_SUBJECT_LENGTH // 2] + text[-MAX_SUBJECT_LENGTH // 2:]
+        elif len(text) > MAX_HEADER_LENGTH:  # shortening it could hide a link or an attachment
+            raise InvalidEmail("The email has a header that is too long.")
         try:
             return super().header_fetch_parse(name, text)
         except Exception:  # Python's header parser can crash on malformed input
@@ -336,20 +337,63 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     return "\n".join(texts), links, attachments
 
 
-def read_address(message, name: str) -> tuple[str, str]:
-    """Return the display name and address from a header such as From."""
-    # When an unquoted name holds an address, Python returns that one and drops the real one in the
-    # brackets, so look at the original header.
-    received = [value for header, value in message.raw_items() if header.lower() == name.lower()]
-    match = UNQUOTED_NAME.fullmatch(header_text(received[0])) if received else None
-    if match and "@" in match.group(1):
-        return match.group(1).strip(), match.group(2)
-    try:
-        first = message[name].addresses[0]
-        # Without a domain, addr_spec can be "<>", so take only the part before the "@".
-        return first.display_name, first.addr_spec if first.domain else first.username
-    except (AttributeError, IndexError):  # the header is missing, empty or broken
-        return "", ""
+def raw_header(message, name: str) -> str:
+    """Return the first header with this name as it was received, or "" if there is none."""
+    values = [value for header, value in message.raw_items() if header.lower() == name.lower()]
+    return header_text(values[0]) if values else ""
+
+
+def hide_quoted(text: str) -> str:
+    """Replace quoted text and (comments) by "_", so that addresses inside them are not found."""
+    shown, in_quotes, depth, escaped = [], False, 0, False
+    for letter in text:
+        hidden = in_quotes or depth > 0
+        if escaped:  # the letter after a backslash has no special meaning
+            escaped = False
+        elif letter == "\\":
+            escaped = True
+        elif letter == '"' and not depth:
+            in_quotes, hidden = not in_quotes, True
+        elif letter == "(" and not in_quotes:
+            depth, hidden = depth + 1, True
+        elif letter == ")" and depth:
+            depth -= 1
+        shown.append("_" if hidden else letter)
+    return "".join(shown)
+
+
+def find_addresses(text: str) -> list[re.Match]:
+    """Find the email addresses in a text. Group 1 is the address."""
+    return [match for match in re.finditer(r'([^\s<>,;"]+)', text) if "@" in match.group(1)]
+
+
+def decode_words(text: str) -> str:
+    """Decode the parts of a header that are written like "=?utf-8?b?UGF5UGFs?="."""
+    return str(SafePolicy().header_fetch_parse("Subject", text))
+
+
+def read_sender(header: str) -> tuple[str, str]:
+    """Split a From header into the name that the reader sees and the real address.
+
+    Python's own parser is not used, because for ceo@corp.com <a@evil.net> it returns the wrong address.
+    """
+    name, address = header, ""
+    for text in (hide_quoted(header), header):  # the second try is for a quote that never ends
+        in_brackets = [match for match in re.finditer(r"<([^<>]*)>", text) if "@" in match.group(1)]
+        found = in_brackets or find_addresses(text)
+        if found:
+            real = found[-1]
+            name = header[:real.start()] + " " + header[real.end():]
+            address = "".join(header[real.start(1):real.end(1)].split())
+            break
+    name = clean_spaces(name.replace('"', "").replace("\\", ""))
+    return decode_words(name), decode_words(address)
+
+
+def read_reply_to(header: str) -> str:
+    """Return all addresses of a Reply-To header, separated by commas."""
+    found = find_addresses(hide_quoted(header)) or find_addresses(header)
+    return ", ".join(header[match.start():match.end()] for match in found)
 
 
 def body_only_email(raw: bytes) -> Email:
@@ -372,17 +416,17 @@ def parse_email(raw: bytes) -> Email:
         text, links, attachments = read_parts(message)
     except RecursionError:
         raise InvalidEmail("The email has too many messages nested inside each other.")
-    sender_name, sender_address = read_address(message, "From")
+    sender_name, sender_address = read_sender(raw_header(message, "From"))
     return Email(
         has_headers=True,
         sender_name=sender_name,
         sender_address=sender_address,
-        reply_to=read_address(message, "Reply-To")[1],
+        reply_to=read_reply_to(raw_header(message, "Reply-To")),
         subject=str(message.get("Subject", "")),
         text=text,
         links=links,
         attachments=attachments,
-        auth_results=str(message.get("Authentication-Results", "")),
+        auth_results=raw_header(message, "Authentication-Results"),
     )
 
 
@@ -486,7 +530,7 @@ ORG_NAMES = NameIndex({compact(name): org["name"]
 # For names written in text: every name and alias, including Hebrew, without spaces.
 ORG_NAMES_IN_TEXT = {"".join(skeleton(word) for word in re.findall(r"\w+", name)): org["name"]
                      for org in ORGS for name in [org["name"], *org["aliases"]]}
-MAX_ORG_WORDS = max(len(name.split()) for org in ORGS for name in [org["name"], *org["aliases"]])
+LONGEST_ORG_NAME = max(map(len, ORG_NAMES_IN_TEXT))
 POPULAR = load_popular(DATA_DIR / "popular_domains.txt")
 
 
@@ -644,12 +688,16 @@ def clean_name(name: str) -> str:
 
 def find_org_in_name(name: str) -> str | None:
     """Return the organization that a display name mentions, or None."""
-    words = [skeleton(word) for word in re.findall(r"\w+", clean_name(name))]
+    text = EMAIL_ADDRESS.sub(" ", clean_name(name))  # an address in the name is checked separately
+    words = re.findall(r"[^\W_]+", text)
     for start in range(len(words)):
-        for end in range(start + 1, start + 1 + MAX_ORG_WORDS):
-            org = ORG_NAMES_IN_TEXT.get("".join(words[start:end]))
-            if org:
-                return org
+        for joined in word_forms(words[start]):
+            for next_word in [*words[start + 1:start + 1 + LONGEST_ORG_NAME], ""]:  # also finds "Pay Pal"
+                if joined in ORG_NAMES_IN_TEXT:
+                    return ORG_NAMES_IN_TEXT[joined]
+                joined += skeleton(next_word)
+                if len(joined) > LONGEST_ORG_NAME:
+                    break
     return None
 
 
@@ -675,20 +723,27 @@ def name_words(name: str) -> list[str]:
     return [word for word in re.findall(r"[a-z]{4,}", plain) if word not in GENERIC_WORDS]
 
 
+def other_address_signals(name: str, domain: str) -> list[Signal]:
+    """Find an address in the sender's name that is not at the sender's own domain."""
+    for match in EMAIL_ADDRESS.finditer(clean_name(name)):
+        other = registered_domain(match.group(1))
+        if other != domain:
+            org = None if other in FREE_MAIL else ORG_DOMAINS.get(other)
+            return [Signal("sender_name_has_other_address", "sender",
+                           f"The sender's name shows an address at {readable(other)}, "
+                           f"but the email comes from {readable(domain) or 'no address'}.", f"org:{org}" if org else "")]
+    return []
+
+
 def name_signals(email: Email, domain: str) -> list[Signal]:
     """Compare the sender's name with the sender's address and with the links."""
-    shown = readable(domain) or "no address"
-    other = EMAIL_ADDRESS.search(clean_name(email.sender_name))
-    if other and registered_domain(other.group(1)) != domain:
-        return [Signal("sender_name_has_other_address", "sender",
-                       f"The sender's name shows an address at {readable(other.group(1))}, "
-                       f"but the email comes from {shown}.")]
     org = ORG_DOMAINS.get(domain)
     if org and org == find_org_in_name(email.sender_name):  # Google writing from youtube.com is fine
         return []
     words = name_words(email.sender_name)
     if not words or any(word in email.sender_address.lower() for word in words):
         return []
+    shown = readable(domain) or "no address"
     signals = [Signal("sender_name_not_in_address", "sender",
                       f"The sender's name does not appear in the address, which is at {shown}.")]
     for link_domain in sorted({registered_domain(link.host) for link in email.links}):
@@ -711,20 +766,22 @@ def check_sender(email: Email) -> list[Signal]:
     if not email.has_headers:
         return []
     domain = address_domain(email.sender_address)
-    signals = impersonation_signals(email.sender_name, domain)
-    if not signals:  # otherwise these would describe the same deception again
-        if has_mixed_letters(domain):
-            signals.append(Signal("sender_mixed_letters", "sender",
-                                  f"The sender's domain {readable(domain)} mixes letters from different alphabets."))
-        signals += name_signals(email, domain)
+    signals = impersonation_signals(email.sender_name, domain) + other_address_signals(email.sender_name, domain)
+    if not signals:  # otherwise the name is already known to be false
+        signals = name_signals(email, domain)
+    if has_mixed_letters(domain) and not find_impersonated_org(domain):
+        signals.append(Signal("sender_mixed_letters", "sender",
+                              f"The sender's domain {readable(domain)} mixes letters from different alphabets."))
     if DMARC_FAIL.search(email.auth_results):
         signals.append(Signal("sender_dmarc_fail", "sender",
                               f"The receiving mail server could not confirm that the email came from "
                               f"{readable(domain) or 'its sender'} (DMARC failed)."))
-    reply_domain = address_domain(email.reply_to)
-    if reply_domain and reply_domain != domain:
-        signals.append(Signal("sender_reply_to_differs", "sender",
-                              f"Replies go to {readable(reply_domain)}, not to {readable(domain) or 'the sender'}."))
+    for address in email.reply_to.split(", "):
+        reply_domain = address_domain(address)
+        if reply_domain and reply_domain != domain:
+            signals.append(Signal("sender_reply_to_differs", "sender",
+                                  f"Replies go to {readable(reply_domain)}, not to {readable(domain) or 'the sender'}."))
+            break
     return signals
 
 
@@ -742,10 +799,10 @@ def domain_age_days(domain: str) -> int | None:
     """Return how many days ago a domain was registered, or None if that is unknown."""
     try:
         domain = domain.encode("idna").decode()
-        if not DOMAIN_NAME.fullmatch(domain):  # nothing but a plain domain may leave the computer
+        if not DOMAIN_NAME.fullmatch(domain) or is_ip_address(domain):  # nothing but a plain domain may leave the computer
             return None
         return (datetime.now(timezone.utc) - registration_date(domain)).days
-    except (OSError, HTTPException, ValueError, LookupError, TypeError, StopIteration):
+    except (OSError, HTTPException, ValueError, LookupError, TypeError, StopIteration, RecursionError):
         return None
 
 
