@@ -168,7 +168,8 @@ def is_body(part) -> bool:
     """Tell whether a part has text that should be read as part of the message."""
     if part.get_content_maintype() == "multipart":  # broken: its parts could not be split
         return True
-    return part.get_content_type() in ("text/plain", "text/html") and not is_file(part)
+    is_text = part.get_content_type() in ("text/plain", "text/html")
+    return is_text and part.get_content_disposition() != "attachment"
 
 
 def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
@@ -177,7 +178,7 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     for part in message.walk():
         if part.is_multipart():  # a container: walk() visits what is inside it
             continue
-        # A broken multipart can be both a file and body text, so that neither hides the other.
+        # A part with a filename can be both a file and body text, so that neither hides the other.
         if is_file(part) or not is_body(part):
             data = part.get_payload(decode=True) or b""
             attachments.append(Attachment(part.get_filename() or "", part.get_content_type(), data))

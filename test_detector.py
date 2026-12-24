@@ -205,3 +205,23 @@ def test_long_run_of_brackets_after_a_url_is_parsed_quickly():
     e = parse_email(raw)
     assert time.perf_counter() - start < 5
     assert [l.url for l in e.links] == ["http://a.com"]
+
+
+@pytest.mark.parametrize("headers", [
+    'Content-Type: text/html; name="m.html"',
+    'Content-Type: text/html\r\nContent-Disposition: inline; filename="m.html"',
+])
+def test_text_part_with_a_filename_is_listed_and_read(headers):
+    raw = f'From: a@x.com\r\n{headers}\r\n\r\n<p>Pay now <a href="https://evil.com">here</a></p>'
+    e = parse_email(raw.encode())
+    assert "Pay now" in e.text
+    assert [l.host for l in e.links] == ["evil.com"]
+    assert [a.filename for a in e.attachments] == ["m.html"]
+
+
+def test_text_part_marked_as_attachment_is_not_read():
+    raw = (b'From: a@x.com\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename="m.html"\r\n\r\n'
+           b'<p>Pay now <a href="https://evil.com">here</a></p>')
+    e = parse_email(raw)
+    assert (e.text, e.links) == ("", [])
+    assert [a.filename for a in e.attachments] == ["m.html"]
