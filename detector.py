@@ -7,7 +7,7 @@ import ipaddress
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from http.client import HTTPException
@@ -51,6 +51,9 @@ POINTS = {
     "sender_flagged_before": 20,
     "sender_name_not_in_address": 10,
     "sender_name_matches_links_only": 10,
+    "wording_request": 10,
+    "wording_pressure": 10,
+    "wording_request_with_pressure": 30,
 }
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "rebrand.ly",
               "cutt.ly", "rb.gy", "t.ly", "shorturl.at", "tiny.cc", "lnkd.in"}
@@ -77,6 +80,43 @@ UNQUOTED_NAME = re.compile(r'([^<>,"]*)<([^<>@\s]+@[^<>@\s]+)>[^<>,]*')
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
+# What an email may ask for: tag -> (actions, objects). A request is an action close to an object.
+# Hebrew words that also have a common innocent meaning appear only with the word after them.
+REQUESTS = {
+    "credentials": (
+        "confirm, verify, validate, update, enter, provide, submit, send, unlock, restore, reactivate, log in, "
+        "login, sign in, הזן, הזיני, הזינו, להזין, אשר את, אשרי, אשרו, לאשר, אמת את, אמתי, אמתו, לאמת, עדכן, "
+        "עדכני, עדכנו, לעדכן, מלאו, למלא, שלח, שלחי, שלחו, לשלוח, התחבר, התחברי, התחברו, להתחבר",
+        "password, passcode, pin, pin code, account, identity, credentials, username, credit card, card number, "
+        "card details, billing, billing details, bank details, personal details, personal information, "
+        "social security, verification code, security code, סיסמה, סיסמא, סיסמת, סיסמתך, חשבון, חשבונך, "
+        "חשבונכם, פרטיך, פרטיכם, פרטים אישיים, פרטי אשראי, כרטיס אשראי, תעודת זהות, קוד אימות"),
+    "money": (
+        "send, transfer, wire, pay, buy, purchase, העבר את, העבירי, העבירו, להעביר, שלם את, שלמי, שלמו, לשלם, "
+        "קנה, קני, קנו, לקנות, לרכוש, שלח, שלחי, שלחו, לשלוח",
+        "money, funds, payment, invoice, gift card, gift cards, bank account, bitcoin, wire transfer, כסף, "
+        "תשלום, חשבון בנק, חשבונית, כרטיס מתנה, כרטיסי מתנה, העברה בנקאית"),
+    "open_file": (
+        "open, download, run, view, review, פתח, פתחי, פתחו, לפתוח, הורד, הורידי, הורידו, להוריד, הפעל, "
+        "הפעילו, להפעיל",
+        "attachment, attached, file, document, invoice, macros, קובץ, מסמך, חשבונית, צרופה"),
+}
+REQUEST_MEANINGS = {"credentials": "give personal details", "money": "send money", "open_file": "open a file"}
+# Urgency, threats, secrecy and temptation. "#" stands for any number.
+PRESSURE = (
+    "urgent, urgently, immediately, asap, as soon as possible, act now, final notice, final warning, last warning, "
+    "last chance, within # hours, within # days, within one hour, suspended, suspension, will be closed, "
+    "will be terminated, will be cancelled, will be canceled, will be locked, will be deleted, has been locked, "
+    "has been limited, legal action, lose access, unusual activity, suspicious activity, don't tell, do not tell, "
+    "don't mention, do not discuss, keep this confidential, keep it confidential, keep this secret, between us, "
+    "you won, you have won, you've won, lottery, claim your, דחוף, דחופה, בדחיפות, מיידי, מיידית, תוך # שעות, "
+    "תוך # ימים, התראה אחרונה, הודעה אחרונה, אזהרה אחרונה, הזדמנות אחרונה, ייחסם, תיחסם, ייחסמו, נחסם, נחסמה, "
+    "יבוטל, תבוטל, יושעה, הושעה, ייסגר, יינעל, ננעל, פעילות חשודה, פעילות חריגה, צעדים משפטיים, אל תספר, "
+    "אל תספרי, אל תספרו, לא לספר, סודיות, יישאר בינינו, זכית, זכיתם"
+)
+MAX_WORDS_BETWEEN = 5  # between the action and the object of a request
+HEBREW_PREFIXES = "והבלכמש"
+HEBREW_VOWELS = re.compile("[\u0591-\u05bd\u05bf-\u05c7]")
 
 
 class InvalidEmail(ValueError):
@@ -359,6 +399,7 @@ class Signal:
     category: str
     reason: str
     key: str = ""  # signs about the same deception share a key, so that it is counted once
+    tags: set[str] = field(default_factory=set)  # what the text asks for, as in REQUESTS
 
     def __post_init__(self):
         """Use the id as the key when no key was given."""
@@ -706,3 +747,78 @@ def domain_age_days(domain: str) -> int | None:
         return (datetime.now(timezone.utc) - registration_date(domain)).days
     except (OSError, HTTPException, ValueError, LookupError, TypeError, StopIteration):
         return None
+
+
+def make_phrase_index() -> dict[str, list[tuple]]:
+    """Arrange all phrases by their first word, as (words, kind, tag), so that lookup is quick."""
+    phrases = [(phrase, "pressure", "") for phrase in PRESSURE.split(", ")]
+    for tag, (actions, objects) in REQUESTS.items():
+        phrases += [(phrase, "action", tag) for phrase in actions.split(", ")]
+        phrases += [(phrase, "object", tag) for phrase in objects.split(", ")]
+    index = {}
+    for phrase, kind, tag in phrases:
+        words = [skeleton(word) for word in phrase.split()]
+        index.setdefault(words[0], []).append((words, kind, tag))
+    return index
+
+
+PHRASES = make_phrase_index()
+
+
+def split_words(text: str) -> list[str]:
+    """Split a text into words the way a reader sees it, without invisible characters or Hebrew vowels."""
+    text = unicodedata.normalize("NFKC", remove_invisible(text)).replace("\u2019", "'")
+    return re.findall(r"[^\W_]+(?:'[^\W_]+)*", HEBREW_VOWELS.sub("", text))
+
+
+def word_forms(word: str) -> list[str]:
+    """Return the forms of a word to look up: any number as "#", and Hebrew also without its prefix."""
+    if word.isdigit():
+        return ["#"]
+    word = skeleton(word)
+    return [word, word[1:]] if len(word) > 3 and word[0] in HEBREW_PREFIXES else [word]
+
+
+def phrases_at(forms: list[list[str]], start: int) -> list[tuple]:
+    """Return the phrases that begin at this word, as (kind, tag, end)."""
+    found = []
+    for form in forms[start]:
+        for words, kind, tag in PHRASES.get(form, []):
+            end = start + len(words)
+            if end <= len(forms) and all(word in forms[start + i] for i, word in enumerate(words[1:], 1)):
+                found.append((kind, tag, end))
+    return found
+
+
+def read_wording(words: list[str]) -> tuple[dict[str, str], str]:
+    """Return the requests, as tag -> quote, and a quote of the first pressure phrase, if any."""
+    forms = [word_forms(word) for word in words]
+    requests, pressure, last = {}, "", {}  # last: where each kind of phrase was last seen
+    for start in range(len(words)):
+        for kind, tag, end in phrases_at(forms, start):
+            quote = f'"{" ".join(words[start:end])}"'
+            if kind == "pressure":
+                pressure = pressure or quote
+                continue
+            partner_end, partner = last.get(("object" if kind == "action" else "action", tag), (None, ""))
+            if partner and 0 <= start - partner_end <= MAX_WORDS_BETWEEN:
+                requests.setdefault(tag, f"{partner} and {quote}")
+            last[kind, tag] = (end, quote)
+    return requests, pressure
+
+
+def check_wording(email: Email) -> list[Signal]:
+    """Check what the email asks the reader to do, and whether it applies pressure."""
+    requests, pressure = read_wording(split_words(f"{email.subject}\n{email.text}"))
+    asks = " and ".join(f"{REQUEST_MEANINGS[tag]} ({quote})" for tag, quote in requests.items())
+    if requests and pressure:
+        signal = Signal("wording_request_with_pressure", "wording",
+                        f"The text asks the reader to {asks}, and applies pressure ({pressure}).")
+    elif requests:
+        signal = Signal("wording_request", "wording", f"The text asks the reader to {asks}.")
+    elif pressure:
+        signal = Signal("wording_pressure", "wording", f"The text applies pressure ({pressure}).")
+    else:
+        return []
+    signal.tags = set(requests)
+    return [signal]

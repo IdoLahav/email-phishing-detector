@@ -11,7 +11,7 @@ from email.message import EmailMessage
 import pytest
 
 import detector
-from detector import (InvalidEmail, check_links, check_sender, domain_age_days, find_impersonated_org,
+from detector import (InvalidEmail, check_links, check_sender, check_wording, domain_age_days, find_impersonated_org,
                       has_mixed_letters, parse_email, registered_domain)
 
 
@@ -630,3 +630,68 @@ def test_failed_lookup_is_tried_again_next_time(rdap):
 def test_invalid_domain_is_never_sent(rdap, domain):
     assert domain_age_days(domain) is None
     assert rdap.requests == []
+
+
+def wording(text, subject="Hello"):
+    """Return the id and the tags of the wording sign in a text, or None."""
+    signals = check_wording(parse_email(make_email("a@x.com", subject=subject, body=text)))
+    assert len(signals) <= 1
+    return (signals[0].id, signals[0].tags) if signals else None
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Please confirm your password", ("wording_request", {"credentials"})),
+    ("הזן סיסמה", ("wording_request", {"credentials"})),
+    ("נא לעדכן את פרטי כרטיס האשראי שלך", ("wording_request", {"credentials"})),
+    ("Your password has expired, please update it", ("wording_request", {"credentials"})),
+    ("Kindly wire the agreed funds", ("wording_request", {"money"})),
+    ("Download the attached file", ("wording_request", {"open_file"})),
+    ("Final notice: act within 24 hours", ("wording_pressure", set())),
+    ("החשבונית תיחסם תוך 12 שעות", ("wording_pressure", set())),
+    ("Buy gift cards today and don't tell anyone", ("wording_request_with_pressure", {"money"})),
+    ("Buy gift cards today and don’t tell anyone", ("wording_request_with_pressure", {"money"})),
+    ("הפוליסה תבוטל היום. הזן סיסמה", ("wording_request_with_pressure", {"credentials"})),
+    ("זכית! שלחו מספר תעודת זהות", ("wording_request_with_pressure", {"credentials"})),
+])
+def test_suspicious_wording(text, expected):
+    assert wording(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "Lunch on Tuesday?", "Thank you, your payment was received", "Your order has shipped", "",
+    "המסמך אשר נשלח אליך", "תודה, התשלום התקבל", "נתראה מחר, באמת תודה על הכול",
+    "Confirm if you can come to the big family dinner. My password manager is great",
+])
+def test_ordinary_wording(text):
+    assert wording(text) is None
+
+
+@pytest.mark.parametrize("text", [
+    "con\u200bfirm your pass\u00adword", "CONFIRM\nYOUR\nPASSWORD", "confirm your p\u0430ssw0rd",  # Cyrillic "а", zero
+    "הזן סִיסְמָה", "ｃｏｎｆｉｒｍ your password",
+])
+def test_disguised_wording_is_read(text):
+    assert wording(text) == ("wording_request", {"credentials"})
+
+
+def test_request_allows_five_words_between_but_not_six():
+    assert wording("confirm one two three four five password")
+    assert wording("confirm one two three four five six password") is None
+
+
+def test_wording_in_the_subject_counts():
+    assert wording("Enter your password", subject="Urgent")[0] == "wording_request_with_pressure"
+
+
+def test_wording_reason_quotes_what_was_found():
+    signal = check_wording(parse_email(b"Confirm your password within 24 hours"))[0]
+    assert '"Confirm" and "password"' in signal.reason and '"within 24 hours"' in signal.reason
+
+
+@pytest.mark.parametrize("text", ["confirm your " * 200_000, "confirm password " * 200_000, "a" * 3_000_000,
+                                  "within " * 400_000, "\u200b" * 3_000_000])
+def test_long_repetitive_text_is_fast(text):
+    raw = b"From: a@x.com\r\n\r\nhi " + text.encode()
+    start = time.perf_counter()
+    check_wording(parse_email(raw))
+    assert time.perf_counter() - start < 5
