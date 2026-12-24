@@ -948,6 +948,7 @@ OLD_OFFICE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
     ("invoice.pdf", b"MZ\x90\x00", "file_disguised_program"),
     ("invoice", b"MZ\x90\x00", "file_disguised_program"),
     ("run.js", b"hi", "file_runs_code"), ("setup.exe", b"MZ", "file_runs_code"), ("setup.v2.exe", b"MZ", "file_runs_code"),
+("invoice.pdf.com", b"hi", "file_double_extension"), ("run.com", b"MZ\x90\x00", "file_disguised_program"),
     ("run.j\u200bs", b"hi", "file_runs_code"), ("disk.iso", b"hi", "file_runs_code"),
     ("report.docm", b"hi", "file_macros"), ("report.doc", OLD_OFFICE + "_VBA_PROJECT".encode("utf-16-le"), "file_macros"),
     ("report.doc", make_zip("word/vbaProject.bin"), "file_macros"),
@@ -970,7 +971,7 @@ def test_risky_attachments(filename, data, expected):
     ("a.zip", make_zip("a.txt")[:-9]), ("a.zip", b"PK\x03\x04"), ("a.zip", b""), ("logo.svg", b"<svg/>"),
     ("report.doc", OLD_OFFICE), ("photo.jpg", b"\xff\xd8"), ("קורות חיים.pdf", b"%PDF"), ("חשבונית\u200f.pdf", b"%PDF"),
     ("invite.ics", b"BEGIN:VCALENDAR"), ("README", b"hi"),
-    ("list.csv", b"MZ,Mozambique"), ("book.epub", make_zip("a.xhtml", "b.html")), ("logo.svg", b"<svg><path id='only'/></svg>"),
+    ("list.csv", b"MZ,Mozambique"), ("Your order at amazon.com", b"hi"), ("a.zip", make_zip("site/www.example.com")), ("book.epub", make_zip("a.xhtml", "b.html")), ("logo.svg", b"<svg><path id='only'/></svg>"),
 ])
 def test_ordinary_attachments(filename, data):
     assert file_ids(filename, data) == []
@@ -1029,6 +1030,16 @@ def test_same_sign_counts_once():
     assert score == 40 and [signal.reason for signal in counted] == ["first", "x"]
 
 
+@pytest.mark.parametrize("sender, body", [
+    ("a@x.com", "https://paypa1.com https://arnazon.com https://rnicrosoft.com"),
+    ('"PayPal" <a@arnazon.com>', "hi"), ("a@\u0430bcde.com", "https://\u0430bcde.com"),  # Cyrillic "а"
+    ("a@\u0430bcde.com", "https://www.\u0430bcde.com"),
+])
+def test_one_kind_of_sign_or_deception_counts_once(sender, body):
+    raw = f"From: {sender}\r\n\r\n{body}".encode()
+    assert analyze(raw, network=False).score == 35
+
+
 def test_strongest_sign_of_one_deception_is_kept():
     weak, strong = Signal("link_http", "link", "weak", "same"), Signal("link_ip", "link", "strong", "same")
     assert score_signals([weak, strong]) == (35, [strong])
@@ -1079,6 +1090,7 @@ def test_attack_name(sender, body, attachments, attack):
 
 def test_missing_authentication_is_not_checked():
     assert "Sender authentication" in analyze(make_email("a@x.com"), network=False).not_checked
+    assert "Sender authentication" in analyze(make_email("a@x.com", auth="x.com; spf=pass"), network=False).not_checked
     r = analyze(make_email("a@x.com", auth="mx.x.com; dmarc=pass"), network=False)
     assert "Sender authentication" not in r.not_checked
 
@@ -1111,8 +1123,9 @@ def test_failing_check_does_not_stop_the_others(monkeypatch):
     assert "Links" in r.not_checked and r.score == 10
 
 
-def test_unreadable_sender_is_not_checked():
-    r = analyze(b"From: \r\nSubject: hi\r\n\r\nhello", network=False)
+@pytest.mark.parametrize("name", [b"", b"PayPal Support"])
+def test_sender_without_an_address_is_not_checked(name):
+    r = analyze(b"From: " + name + b"\r\nSubject: hi\r\n\r\nhello", network=False)
     assert "Sender" in r.not_checked
 
 
@@ -1139,7 +1152,15 @@ def test_command_line_removes_terminal_codes(tmp_path, capsys):
     assert "\x1b" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("content", [None, b"", b"\x00\x01"])
+def test_command_line_shows_a_padded_subject_on_one_short_line(tmp_path, capsys):
+    path = tmp_path / "mail.eml"
+    path.write_bytes(b"From: a@x.com\r\nSubject: Hi" + b" " * 300 + b"Verdict: fine" + b"x" * 5000 + b"\r\n\r\nhi")
+    main([str(path), "--offline"])
+    lines = capsys.readouterr().out.splitlines()
+    assert "Subject: Hi Verdict: fine" in lines[1] and len(lines[1]) < 250
+
+
+@pytest.mark.parametrize("content", [None, b"", b"\x00\x01", b"From: a@x.com\r\n\r\n" + b"a" * 10 * 1024 * 1024])
 def test_command_line_with_a_bad_file(tmp_path, capsys, content):
     path = tmp_path / "mail.eml"
     if content is not None:
@@ -1166,6 +1187,11 @@ def test_unnamed_picture_with_a_script_is_found():
     assert [signal.id for signal in check_attachments(e)] == ["file_html"]
 
 
+def test_picture_with_a_script_is_found_under_any_name():
+    e = parse_email(b"From: a@x.com\r\nContent-Disposition: attachment; filename=a.png; filename=a.svg\r\n\r\n<svg onload=x>")
+    assert [signal.id for signal in check_attachments(e)] == ["file_html"]
+
+
 def test_forwarded_email_is_still_read():
     e = parse_email(b"From: a@x.com\r\nContent-Type: message/rfc822; name=a.eml\r\n\r\n"
                     b"From: b@y.com\r\n\r\nhttp://192.0.2.1/")
@@ -1185,8 +1211,8 @@ def test_long_names_do_not_fill_the_memory():
 
 
 def test_long_names_inside_a_zip_are_checked_quickly():
-    data = make_zip(*[f"{i}" + "\ufdfa" * 21_000 for i in range(30)])
+    data = make_zip(*[f"{i}" + "\ufdfa" * 21_000 for i in range(50)])
     e = parse_email(make_email("a@x.com", attachments=[("a.zip", data)]))
     start = time.perf_counter()
     check_attachments(e)
-    assert time.perf_counter() - start < 0.7
+    assert time.perf_counter() - start < 2

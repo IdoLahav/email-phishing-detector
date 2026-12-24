@@ -72,7 +72,7 @@ def link_signals(link: Link) -> list[Signal]:
         add("link_impersonation", f"A link goes to {shown}, which does not belong to {org} "
             f"but has an address made to look like it.", f"org:{org}")
     elif has_mixed_letters(link.host):
-        add("link_mixed_letters", f"A link goes to {shown}, which mixes letters from different alphabets.")
+        add("link_mixed_letters", f"A link goes to {shown}, which mixes letters from different alphabets.", f"mixed:{shown}")
     if is_ip_address(link.host):
         add("link_ip", f"A link goes to the number address {shown} instead of a named site.")
     elif link.host.rsplit(".", 1)[-1] in UNUSUAL_TLDS:

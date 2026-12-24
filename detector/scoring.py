@@ -65,12 +65,14 @@ ADVICE = {
 def score_signals(signals: list[Signal]) -> tuple[int, list[Signal]]:
     """Return the score, up to 100, and the signs that were counted, strongest first.
 
-    Signs with the same key describe the same deception, so only the strongest of them is counted.
+    Each kind of sign counts once. Signs with the same key describe the same deception, so they count once too.
     """
-    counted = {}
+    counted, seen = [], set()
     for signal in sorted(signals, key=lambda signal: -signal.points):
-        counted.setdefault(signal.key, signal)
-    return min(100, sum(signal.points for signal in counted.values())), list(counted.values())
+        if signal.id not in seen and signal.key not in seen:
+            counted.append(signal)
+            seen |= {signal.id, signal.key}
+    return min(100, sum(signal.points for signal in counted)), counted
 
 
 def verdict_for(score: int) -> str:

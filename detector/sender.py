@@ -116,7 +116,8 @@ def check_sender(email: Email) -> list[Signal]:
         signals = name_signals(email, domain)
     if has_mixed_letters(domain) and not find_impersonated_org(domain):
         signals.append(Signal("sender_mixed_letters", "sender",
-                              f"The sender's domain {readable(domain)} mixes letters from different alphabets."))
+                              f"The sender's domain {readable(domain)} mixes letters from different alphabets.",
+                              f"mixed:{readable(domain)}"))
     if DMARC_FAIL.search(email.auth_results):
         signals.append(Signal("sender_dmarc_fail", "sender",
                               f"The receiving mail server could not confirm that the email came from "

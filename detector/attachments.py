@@ -9,7 +9,7 @@ from detector.headers import clean_spaces, remove_invisible
 from detector.parsing import Attachment, Email
 from detector.scoring import POINTS, Signal
 
-RUNS_CODE = {"exe", "scr", "com", "bat", "cmd", "pif", "msi", "msix", "msp", "appx", "appinstaller", "dll", "cpl",
+RUNS_CODE = {"exe", "scr", "bat", "cmd", "pif", "msi", "msix", "msp", "appx", "appinstaller", "dll", "cpl",
              "js", "jse", "vbs", "vbe", "wsf", "wsh", "sct", "hta", "ps1", "psm1", "lnk", "url", "reg", "inf", "chm",
              "jar", "xll", "iso", "img", "vhd", "vhdx", "apk", "app", "dmg", "pkg", "deb", "rpm", "sh", "py", "pyw",
              "library-ms", "search-ms", "settingcontent-ms"}
@@ -46,8 +46,11 @@ def name_sign(filename: str) -> str | None:
     if REVERSING_MARKS & set(filename):
         return "file_reversed_name"
     *before, last = endings(filename) or [""]
+    # ".com" is also an old program ending, but alone it is usually a site name, such as "Your order at amazon.com".
+    if last in RUNS_CODE | {"com"} and before and before[-1] in LOOKS_HARMLESS:
+        return "file_double_extension"
     if last in RUNS_CODE:
-        return "file_double_extension" if before and before[-1] in LOOKS_HARMLESS else "file_runs_code"
+        return "file_runs_code"
     if last in MACRO_FILES:
         return "file_macros"
     return "file_html" if last in WEB_PAGES else None
@@ -67,13 +70,13 @@ def is_program(data: bytes) -> bool:
 def content_sign(attachment: Attachment) -> str | None:
     """Return the id of a sign in the content of a file, or None."""
     data = attachment.data
-    ending = (endings(attachment.filename) or [""])[-1]
-    if is_program(data) and ending not in RUNS_CODE:
+    last_endings = {(endings(name) or [""])[-1] for name in [attachment.filename, *attachment.other_names]}
+    if is_program(data) and not last_endings & RUNS_CODE:
         return "file_disguised_program"
     if has_macros(data):
         return "file_macros"
-    is_page = not ending and attachment.content_type == "text/html"
-    is_picture = ending == "svg" or attachment.content_type == "image/svg+xml"
+    is_page = last_endings == {""} and attachment.content_type == "text/html"
+    is_picture = "svg" in last_endings or attachment.content_type == "image/svg+xml"
     is_active = is_picture and ACTIVE_PICTURE.search(data.replace(b"\x00", b""))  # UTF-16 text has zero bytes
     return "file_html" if is_page or is_active else None
 

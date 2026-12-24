@@ -15,6 +15,7 @@ URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 # The start of a URL: "https://", then the user and host part, then everything else.
 URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
 # No working host name is this long, and Python gets very slow on a long one.
+MAX_FILE_SIZE = 10 * 1024 * 1024
 MAX_HOST_LENGTH = 1000
 CONTROL_CHARACTERS = "".join(map(chr, range(33)))  # browsers ignore these around a URL
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -215,6 +216,8 @@ def body_only_email(raw: bytes) -> Email:
 
 def parse_email(raw: bytes) -> Email:
     """Turn the bytes of an email file into an Email."""
+    if len(raw) > MAX_FILE_SIZE:
+        raise InvalidEmail("The file is larger than 10MB.")
     raw = raw.removeprefix(codecs.BOM_UTF8)
     if not raw.strip():
         raise InvalidEmail("The file is empty.")

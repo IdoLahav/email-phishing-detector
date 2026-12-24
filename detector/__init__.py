@@ -60,9 +60,9 @@ def check_history(email: Email, flagged_before: Callable[[str], bool]) -> list[S
 def missing_parts(email: Email) -> list[str]:
     """Return the checks that cannot be done because the email lacks what they need."""
     missing = []
-    if not (email.sender_name or email.sender_address):
+    if not email.sender_address:
         missing.append("Sender")
-    if not email.auth_results:
+    if "dmarc=" not in "".join(email.auth_results.lower().split()):
         missing.append("Sender authentication")
     if not email.has_headers:
         missing.append("Attachments")

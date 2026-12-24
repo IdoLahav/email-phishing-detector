@@ -4,7 +4,9 @@ import sys
 from pathlib import Path
 
 from detector import Result, analyze
-from detector.headers import InvalidEmail
+from detector.headers import InvalidEmail, clean_spaces
+
+MAX_SHOWN_LENGTH = 200
 
 
 def printable(text: str) -> str:
@@ -12,9 +14,15 @@ def printable(text: str) -> str:
     return "".join(letter if letter.isprintable() else " " for letter in text)
 
 
+def short(text: str) -> str:
+    """Shorten a text from the email, so that it cannot fill the screen and look like part of the summary."""
+    text = clean_spaces(printable(text))
+    return text if len(text) <= MAX_SHOWN_LENGTH else text[:MAX_SHOWN_LENGTH] + "..."
+
+
 def summary(result: Result) -> str:
     """Write the result as text."""
-    lines = [f"Sender:  {result.sender}", f"Subject: {result.subject}", "",
+    lines = [f"Sender:  {short(result.sender)}", f"Subject: {short(result.subject)}", "",
              f"Score:   {result.score}/100", f"Verdict: {result.verdict}"]
     if result.not_checked:
         lines.append(f"Not checked: {', '.join(result.not_checked)}")
