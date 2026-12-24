@@ -1,10 +1,12 @@
 """Read an email file and run the phishing checks on it."""
+import binascii
 import codecs
 import email
 import email.policy
 import functools
 import ipaddress
 import json
+import quopri
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -22,7 +24,6 @@ URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
 # No working host name is this long, and Python gets very slow on a long one.
 MAX_HOST_LENGTH = 1000
-MAX_SUBJECT_LENGTH = 10_000  # a longer one is shortened, because Python reads it slowly
 MAX_HEADER_LENGTH = 100_000  # an email with a longer header is refused
 # Characters that browsers skip in a host name although they are not format characters.
 SKIPPED_MARKS = {"\u034f", "\u180b", "\u180c", "\u180d", "\u180f",
@@ -76,45 +77,61 @@ FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.
 # Words that say nothing about who the sender is.
 GENERIC_WORDS = {"support", "team", "service", "info", "customer", "account", "security", "noreply"}
 EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
+# For example =?utf-8?b?UGF5UGFs?= : the charset, "b" or "q" for the kind of code, and the coded text.
+ENCODED_WORD = re.compile(r"=\?([^?\s*]{1,40})(?:\*[^?\s]{0,40})?\?([bq])\?([^?]*)\?=", re.IGNORECASE)
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
-# What an email may ask for: tag -> (actions, objects). A request is an action close to an object.
+# What an email may ask for, as (tag, actions, objects). A request is an action close to an object.
+# English words also match their plural, and Hebrew words also match with letters such as "ה" and "ל" before them.
 # Hebrew words that also have a common innocent meaning appear only with the word after them.
-REQUESTS = {
-    "credentials": (
-        "confirm, verify, validate, update, enter, provide, submit, send, unlock, restore, reactivate, log in, "
-        "login, sign in, הזן, הזיני, הזינו, להזין, אשר את, אשרי, אשרו, לאשר, אמת את, אמתי, אמתו, לאמת, עדכן, "
-        "עדכני, עדכנו, לעדכן, מלאו, למלא, שלח, שלחי, שלחו, לשלוח, התחבר, התחברי, התחברו, להתחבר",
-        "password, passcode, pin, pin code, account, identity, credentials, username, credit card, card number, "
-        "card details, billing, billing details, bank details, personal details, personal information, "
-        "social security, verification code, security code, סיסמה, סיסמא, סיסמת, סיסמתך, חשבון, חשבונך, "
-        "חשבונכם, פרטיך, פרטיכם, פרטים אישיים, פרטי אשראי, כרטיס אשראי, תעודת זהות, קוד אימות"),
-    "money": (
-        "send, transfer, wire, pay, buy, purchase, העבר את, העבירי, העבירו, להעביר, שלם את, שלמי, שלמו, לשלם, "
-        "קנה, קני, קנו, לקנות, לרכוש, שלח, שלחי, שלחו, לשלוח",
-        "money, funds, payment, invoice, gift card, gift cards, bank account, bitcoin, wire transfer, כסף, "
-        "תשלום, חשבון בנק, חשבונית, כרטיס מתנה, כרטיסי מתנה, העברה בנקאית"),
-    "open_file": (
-        "open, download, run, view, review, פתח, פתחי, פתחו, לפתוח, הורד, הורידי, הורידו, להוריד, הפעל, "
-        "הפעילו, להפעיל",
-        "attachment, attached, file, document, invoice, macros, קובץ, מסמך, חשבונית, צרופה"),
-}
+REQUESTS = [
+    ("credentials",
+     "confirm, verify, validate, update, enter, provide, submit, send, unlock, restore, reactivate, reset, renew, "
+     "recover, change, log in, log into, log on, login, sign in, sign into, fill in, fill out, "
+     "הזן, הזיני, הזינו, להזין, הזנת, הקלד, הקלידי, הקלידו, להקליד, הקלדת, אשר את, אשרי, אשרו, לאשר, אמת את, אמתי, "
+     "אמתו, לאמת, אימות, עדכן, עדכני, עדכנו, לעדכן, עדכון, אפס את, אפסי, אפסו, לאפס, איפוס, מלאו, למלא, "
+     "שלח, שלחי, שלחו, לשלוח, התחבר, התחברי, התחברו, להתחבר, התחברות",
+     "password, passcode, pin, pin code, account, identity, credential, username, credit card, card number, "
+     "card detail, billing, billing detail, bank detail, personal detail, personal information, login detail, "
+     "social security, verification code, security code, סיסמה, סיסמא, סיסמת, סיסמתך, סיסמתכם, סיסמאות, חשבון, חשבונך, "
+     "חשבונכם, פרטיך, פרטייך, פרטיכם, פרטים שלך, פרטים שלכם, פרטים אישיים, פרטי אשראי, כרטיס אשראי, תעודת זהות, "
+     "קוד אימות"),
+    ("money",
+     "send, transfer, wire, pay, buy, purchase, העבר את, העבירי, העבירו, להעביר, שלם את, שלמי, שלמו, לשלם, "
+     "קנה, קני, קנו, לקנות, לרכוש, שלח, שלחי, שלחו, לשלוח",
+     "money, fund, payment, gift card, bank account, bitcoin, wire transfer, כסף, "
+     "תשלום, חשבון בנק, כרטיס מתנה, כרטיסי מתנה, העברה בנקאית"),
+    ("money", "pay, settle, שלם את, שלמי, שלמו, לשלם", "invoice, bill, חשבונית"),
+    ("open_file",
+     "open, download, run, view, review, פתח, פתחי, פתחו, לפתוח, הורד, הורידי, הורידו, להוריד, הפעל, "
+     "הפעילו, להפעיל",
+     "attachment, attached, file, document, invoice, macro, קובץ, מסמך, חשבונית, צרופה"),
+]
 REQUEST_MEANINGS = {"credentials": "give personal details", "money": "send money", "open_file": "open a file"}
 # Urgency, threats, secrecy and temptation. "#" stands for any number.
 PRESSURE = (
     "urgent, urgently, immediately, asap, as soon as possible, act now, final notice, final warning, last warning, "
-    "last chance, within # hours, within # days, within one hour, suspended, suspension, will be closed, "
+    "within # hour, next # hour, within one hour, expire today, will expire, suspended, suspension, will be closed, "
     "will be terminated, will be cancelled, will be canceled, will be locked, will be deleted, has been locked, "
     "has been limited, legal action, lose access, unusual activity, suspicious activity, don't tell, do not tell, "
     "don't mention, do not discuss, keep this confidential, keep it confidential, keep this secret, between us, "
     "you won, you have won, you've won, lottery, claim your, דחוף, דחופה, בדחיפות, מיידי, מיידית, תוך # שעות, "
-    "תוך # ימים, התראה אחרונה, הודעה אחרונה, אזהרה אחרונה, הזדמנות אחרונה, ייחסם, תיחסם, ייחסמו, נחסם, נחסמה, "
-    "יבוטל, תבוטל, יושעה, הושעה, ייסגר, יינעל, ננעל, פעילות חשודה, פעילות חריגה, צעדים משפטיים, אל תספר, "
+    "תוך שעה, תוך שעתיים, תוך יממה, התראה אחרונה, הודעה אחרונה, אזהרה אחרונה, ייחסם, תיחסם, ייחסמו, נחסם, "
+    "נחסמה, יבוטל, תבוטל, יושעה, הושעה, ייסגר, יינעל, ננעל, פעילות חשודה, פעילות חריגה, צעדים משפטיים, אל תספר, "
     "אל תספרי, אל תספרו, לא לספר, סודיות, יישאר בינינו, זכית, זכיתם"
 )
+# A phrase soon after one of these is harmless: "we never ask you to send...", "if you notice unusual activity".
+HARMLESS_AFTER = {
+    "action": "never ask, not ask, won't ask, never request, לא נבקש, לא תתבקש, לא תתבקשו",
+    "pressure": "if you notice, if you see, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
+}
+MAX_WORDS_TO_HARMLESS = 3
 MAX_WORDS_BETWEEN = 5  # between the action and the object of a request
 HEBREW_PREFIXES = "והבלכמש"
+WHOLE_WORDS = {"כאשר", "מאשר", "באשר"}  # here the first letter is not a prefix
+SHORT_HOURS = re.compile(r"\b(\d+)(?:h|hrs?|hours?)\b", re.IGNORECASE)  # "24h", "24hrs"
+LONG_LIGATURES = str.maketrans("\ufdfa\ufdfb", "  ")  # one such letter becomes 18, which is slow
 HEBREW_VOWELS = re.compile("[\u0591-\u05bd\u05bf-\u05c7]")
 
 
@@ -157,20 +174,18 @@ def header_text(value: str) -> str:
     return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-class SafePolicy(email.policy.EmailPolicy):
-    """The default email rules, but a broken header never stops the program."""
+class PlainHeaders(email.policy.EmailPolicy):
+    """Keep every header as plain text. Python's own header reader is slow and can crash on hostile input."""
 
     def header_fetch_parse(self, name, value):
-        """Return the parsed header, or its plain text if Python fails to parse it."""
-        text = header_text(value)
-        if name.lower() == "subject" and len(text) > MAX_SUBJECT_LENGTH:
-            text = text[:MAX_SUBJECT_LENGTH // 2] + text[-MAX_SUBJECT_LENGTH // 2:]
-        elif len(text) > MAX_HEADER_LENGTH:  # shortening it could hide a link or an attachment
+        """Return the text of a header, on one line."""
+        text = header_text(value).replace("\r", "").replace("\n", "").strip()
+        if len(text) > MAX_HEADER_LENGTH:  # shortening it could hide a link or an attachment
             raise InvalidEmail("The email has a header that is too long.")
-        try:
-            return super().header_fetch_parse(name, text)
-        except Exception:  # Python's header parser can crash on malformed input
-            return text
+        if name.lower().startswith("content-"):  # text/html (comment); charset=... -> text/html; charset=...
+            kind, separator, details = text.partition(";")
+            text = "".join(re.sub(r"\([^()]*\)", "", kind).split()) + separator + details
+        return text
 
 
 class HtmlReader(HTMLParser):
@@ -293,13 +308,17 @@ def read_html(html: str) -> tuple[str, list[Link]]:
     return clean_spaces("".join(reader.text_pieces)), links
 
 
-def decode_part(part) -> str:
-    """Decode the text of one email part, falling back to UTF-8."""
-    data = part.get_payload(decode=True) or b""
+def decode_bytes(data: bytes, charset: str) -> str:
+    """Turn bytes into text, falling back to UTF-8 when the charset cannot be used."""
     try:
-        return data.decode(part.get_content_charset() or "utf-8", errors="replace")
-    except (LookupError, ValueError):  # the email names a charset that cannot be used
+        return data.decode(charset, errors="replace")
+    except (LookupError, ValueError):
         return data.decode("utf-8", errors="replace")
+
+
+def decode_part(part) -> str:
+    """Decode the text of one email part."""
+    return decode_bytes(part.get_payload(decode=True) or b"", part.get_content_charset() or "utf-8")
 
 
 def is_file(part) -> bool:
@@ -324,7 +343,7 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
         # A part with a filename can be both a file and body text, so that neither hides the other.
         if is_file(part) or not is_body(part):
             data = part.get_payload(decode=True) or b""
-            attachments.append(Attachment(part.get_filename() or "", part.get_content_type(), data))
+            attachments.append(Attachment(decode_words(part.get_filename() or ""), part.get_content_type(), data))
         if not is_body(part):
             continue
         content = decode_part(part)
@@ -337,14 +356,11 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     return "\n".join(texts), links, attachments
 
 
-def raw_header(message, name: str) -> str:
-    """Return the first header with this name as it was received, or "" if there is none."""
-    values = [value for header, value in message.raw_items() if header.lower() == name.lower()]
-    return header_text(values[0]) if values else ""
-
-
 def hide_quoted(text: str) -> str:
-    """Replace quoted text and (comments) by "_", so that addresses inside them are not found."""
+    """Replace quoted text and (comments) by "_", so that addresses inside them are not found.
+
+    A text with a quote or a comment that never ends is returned unchanged.
+    """
     shown, in_quotes, depth, escaped = [], False, 0, False
     for letter in text:
         hidden = in_quotes or depth > 0
@@ -359,7 +375,7 @@ def hide_quoted(text: str) -> str:
         elif letter == ")" and depth:
             depth -= 1
         shown.append("_" if hidden else letter)
-    return "".join(shown)
+    return text if in_quotes or depth else "".join(shown)
 
 
 def find_addresses(text: str) -> list[re.Match]:
@@ -369,7 +385,22 @@ def find_addresses(text: str) -> list[re.Match]:
 
 def decode_words(text: str) -> str:
     """Decode the parts of a header that are written like "=?utf-8?b?UGF5UGFs?="."""
-    return str(SafePolicy().header_fetch_parse("Subject", text))
+    pieces, end = [], 0  # each piece is [charset, bytes]
+    for match in ENCODED_WORD.finditer(text):
+        between, end = text[end:match.start()], match.end()
+        if between.strip() or not pieces:  # spaces between two encoded parts are not shown
+            pieces.append(["utf-8", between.encode()])
+        charset, kind, data = match.group(1).lower(), match.group(2).lower(), match.group(3)
+        try:
+            data = binascii.a2b_base64(data + "==") if kind == "b" else quopri.decodestring(data.encode(), header=True)
+        except ValueError:  # damaged: skip it like email programs do, and keep reading
+            continue
+        if pieces[-1][0] == charset:  # one letter can be split between two parts
+            pieces[-1][1] += data
+        else:
+            pieces.append([charset, data])
+    pieces.append(["utf-8", text[end:].encode()])
+    return "".join(decode_bytes(data, charset) for charset, data in pieces)
 
 
 def read_sender(header: str) -> tuple[str, str]:
@@ -410,23 +441,23 @@ def parse_email(raw: bytes) -> Email:
     if b"\x00" in raw:
         raise InvalidEmail("The file is binary, not an email.")
     try:
-        message = email.message_from_bytes(raw, policy=SafePolicy())
+        message = email.message_from_bytes(raw, policy=PlainHeaders())
         if "From" not in message:
             return body_only_email(raw)
         text, links, attachments = read_parts(message)
     except RecursionError:
         raise InvalidEmail("The email has too many messages nested inside each other.")
-    sender_name, sender_address = read_sender(raw_header(message, "From"))
+    sender_name, sender_address = read_sender(message.get("From", ""))
     return Email(
         has_headers=True,
         sender_name=sender_name,
         sender_address=sender_address,
-        reply_to=read_reply_to(raw_header(message, "Reply-To")),
-        subject=str(message.get("Subject", "")),
+        reply_to=read_reply_to(message.get("Reply-To", "")),
+        subject=decode_words(message.get("Subject", "")),
         text=text,
         links=links,
         attachments=attachments,
-        auth_results=raw_header(message, "Authentication-Results"),
+        auth_results=message.get("Authentication-Results", ""),
     )
 
 
@@ -807,15 +838,16 @@ def domain_age_days(domain: str) -> int | None:
 
 
 def make_phrase_index() -> dict[str, list[tuple]]:
-    """Arrange all phrases by their first word, as (words, kind, tag), so that lookup is quick."""
-    phrases = [(phrase, "pressure", "") for phrase in PRESSURE.split(", ")]
-    for tag, (actions, objects) in REQUESTS.items():
-        phrases += [(phrase, "action", tag) for phrase in actions.split(", ")]
-        phrases += [(phrase, "object", tag) for phrase in objects.split(", ")]
+    """Arrange all phrases by their first word, as (words, kind, group), so that lookup is quick."""
+    phrases = [("pressure", "", PRESSURE)]
+    phrases += [("harmless", kind, text) for kind, text in HARMLESS_AFTER.items()]
+    for number, (_, actions, objects) in enumerate(REQUESTS):
+        phrases += [("action", number, actions), ("object", number, objects)]
     index = {}
-    for phrase, kind, tag in phrases:
-        words = [skeleton(word) for word in phrase.split()]
-        index.setdefault(words[0], []).append((words, kind, tag))
+    for kind, group, text in phrases:
+        for phrase in text.split(", "):
+            words = [skeleton(word) for word in phrase.split()]
+            index.setdefault(words[0], []).append((words, kind, group))
     return index
 
 
@@ -823,44 +855,54 @@ PHRASES = make_phrase_index()
 
 
 def split_words(text: str) -> list[str]:
-    """Split a text into words the way a reader sees it, without invisible characters or Hebrew vowels."""
-    text = unicodedata.normalize("NFKC", remove_invisible(text)).replace("\u2019", "'")
+    """Split a text into words the way a reader sees it, without links, invisible characters or Hebrew vowels."""
+    text = URL_PATTERN.sub(" ", remove_invisible(text).translate(LONG_LIGATURES))
+    text = SHORT_HOURS.sub(r"\1 hours", unicodedata.normalize("NFKC", text).replace("\u2019", "'"))
     return re.findall(r"[^\W_]+(?:'[^\W_]+)*", HEBREW_VOWELS.sub("", text))
 
 
 def word_forms(word: str) -> list[str]:
-    """Return the forms of a word to look up: any number as "#", and Hebrew also without its prefix."""
+    """Return the forms of a word to look up: a number as "#", no plural "s", and no Hebrew prefixes."""
     if word.isdigit():
         return ["#"]
-    word = skeleton(word)
-    return [word, word[1:]] if len(word) > 3 and word[0] in HEBREW_PREFIXES else [word]
+    forms = [skeleton(word)]
+    if len(word) > 3 and forms[0].endswith("s"):
+        forms.append(forms[0][:-1])
+    for _ in range(2):  # Hebrew can have two prefixes, as in "ולחשבון"
+        if len(forms[-1]) > 3 and forms[-1][0] in HEBREW_PREFIXES and forms[-1] not in WHOLE_WORDS:
+            forms.append(forms[-1][1:])
+    return forms
 
 
 def phrases_at(forms: list[list[str]], start: int) -> list[tuple]:
-    """Return the phrases that begin at this word, as (kind, tag, end)."""
+    """Return the phrases that begin at this word, as (kind, group, end)."""
     found = []
     for form in forms[start]:
-        for words, kind, tag in PHRASES.get(form, []):
+        for words, kind, group in PHRASES.get(form, []):
             end = start + len(words)
             if end <= len(forms) and all(word in forms[start + i] for i, word in enumerate(words[1:], 1)):
-                found.append((kind, tag, end))
+                found.append((kind, group, end))
     return found
 
 
 def read_wording(words: list[str]) -> tuple[dict[str, str], str]:
     """Return the requests, as tag -> quote, and a quote of the first pressure phrase, if any."""
     forms = [word_forms(word) for word in words]
-    requests, pressure, last = {}, "", {}  # last: where each kind of phrase was last seen
+    requests, pressure, last = {}, "", {}  # last: where each kind of phrase was last seen, and its quote
     for start in range(len(words)):
-        for kind, tag, end in phrases_at(forms, start):
+        for kind, group, end in phrases_at(forms, start):
             quote = f'"{" ".join(words[start:end])}"'
+            harmless_end, _ = last.get(("harmless", kind), (None, ""))
+            if harmless_end is not None and start - harmless_end <= MAX_WORDS_TO_HARMLESS:
+                continue
+            last[kind, group] = (end, quote)
             if kind == "pressure":
                 pressure = pressure or quote
+            if kind not in ("action", "object"):
                 continue
-            partner_end, partner = last.get(("object" if kind == "action" else "action", tag), (None, ""))
+            partner_end, partner = last.get(("object" if kind == "action" else "action", group), (None, ""))
             if partner and 0 <= start - partner_end <= MAX_WORDS_BETWEEN:
-                requests.setdefault(tag, f"{partner} and {quote}")
-            last[kind, tag] = (end, quote)
+                requests.setdefault(REQUESTS[group][0], f"{partner} and {quote}")
     return requests, pressure
 
 
