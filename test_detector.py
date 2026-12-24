@@ -6,11 +6,13 @@ import email.policy
 import io
 import json
 import time
+import zipfile
 from email.message import EmailMessage
 
 import pytest
 
 from detector import names, parsing, sender
+from detector.attachments import check_attachments
 from detector.headers import InvalidEmail
 from detector.links import check_links
 from detector.names import find_impersonated_org, has_mixed_letters, registered_domain
@@ -910,3 +912,87 @@ def test_long_repetitive_text_is_fast(text):
     start = time.perf_counter()
     check_wording(parse_email(raw))
     assert time.perf_counter() - start < 5
+
+
+def make_zip(*filenames, locked=False):
+    """Build a ZIP file with small text files. A locked one is marked as needing a password."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for filename in filenames:
+            archive.writestr(filename, "hi")
+    raw = bytearray(data.getvalue())
+    if locked:
+        raw[6] |= 1  # the flags of the first file, next to its content
+        raw[raw.index(b"PK\x01\x02") + 8] |= 1  # the same flags in the list of files
+    return bytes(raw)
+
+
+def file_ids(filename, data=b"hi"):
+    """Return the ids of the signs found in one attached file."""
+    return [signal.id for signal in check_attachments(parse_email(make_email("a@x.com", attachments=[(filename, data)])))]
+
+
+OLD_OFFICE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+@pytest.mark.parametrize("filename, data, expected", [
+    ("invoice.pdf.exe", b"MZ", "file_double_extension"),
+    ("invoice.pdf          .exe", b"MZ", "file_double_extension"),
+    ("INVOICE.PDF.EXE", b"MZ", "file_double_extension"),
+    ("invoice.pdf.exe. ", b"MZ", "file_double_extension"),  # Windows ignores the end
+    ("invoice\u202efdp.exe", b"MZ", "file_reversed_name"),
+    ("invoice.pdf", b"MZ\x90", "file_disguised_program"),
+    ("invoice", b"MZ\x90", "file_disguised_program"),
+    ("run.js", b"hi", "file_runs_code"), ("setup.exe", b"MZ", "file_runs_code"), ("setup.v2.exe", b"MZ", "file_runs_code"),
+    ("run.j\u200bs", b"hi", "file_runs_code"), ("disk.iso", b"hi", "file_runs_code"),
+    ("report.docm", b"hi", "file_macros"), ("report.doc", OLD_OFFICE + "_VBA_PROJECT".encode("utf-16-le"), "file_macros"),
+    ("report.doc", make_zip("word/vbaProject.bin"), "file_macros"),
+    ("login.html", b"hi", "file_html"), ("invoice.pdf.htm", b"hi", "file_html"),
+    ("logo.svg", b"<svg><SCRIPT>1</SCRIPT></svg>", "file_html"),
+    ("a.zip", make_zip("a.txt", locked=True), "file_locked_zip"),
+    ("a.dat", make_zip("a.txt", locked=True), "file_locked_zip"),
+    ("a.zip", make_zip("docs/a.txt", "docs/invoice.pdf.exe"), "file_double_extension"),
+    ("a.zip", make_zip("run.vbs", locked=True), "file_runs_code"),
+])
+def test_risky_attachments(filename, data, expected):
+    assert file_ids(filename, data) == [expected]
+
+
+@pytest.mark.parametrize("filename, data", [
+    ("invoice.pdf", b"%PDF-1.7"), ("report.v2.docx", make_zip("word/document.xml")), ("a.zip", make_zip("a.txt")),
+    ("a.zip", make_zip("a.txt")[:-9]), ("a.zip", b"PK\x03\x04"), ("a.zip", b""), ("logo.svg", b"<svg/>"),
+    ("report.doc", OLD_OFFICE), ("photo.jpg", b"\xff\xd8"), ("קורות חיים.pdf", b"%PDF"), ("חשבונית\u200f.pdf", b"%PDF"),
+    ("invite.ics", b"BEGIN:VCALENDAR"), ("README", b"hi"),
+])
+def test_ordinary_attachments(filename, data):
+    assert file_ids(filename, data) == []
+
+
+@pytest.mark.parametrize("headers", [
+    "Content-Disposition: attachment; filename=a.pdf; filename*=utf-8''run.exe",
+    "Content-Disposition: attachment; filename=run.exe; filename*=utf-8''a.pdf",
+    "Content-Type: application/pdf; name=run.exe\r\nContent-Disposition: attachment; filename=a.pdf",
+])
+def test_every_name_of_a_file_is_checked(headers):
+    e = parse_email(f"From: a@x.com\r\n{headers}\r\n\r\nhi".encode())
+    assert [signal.id for signal in check_attachments(e)] == ["file_runs_code"]
+
+
+def test_attached_page_without_a_name_is_found():
+    e = parse_email(b"From: a@x.com\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\n\r\nhi")
+    assert [signal.id for signal in check_attachments(e)] == ["file_html"]
+
+
+def test_attachment_reason_names_the_file():
+    e = parse_email(make_email("a@x.com", attachments=[("a.zip", make_zip("run.vbs")), ("ab\u202efdp.exe", b"MZ")]))
+    first, second = [signal.reason for signal in check_attachments(e)]
+    assert "run.vbs" in first and "a.zip" in first
+    assert "abfdp.exe" in second and "\u202e" not in second
+
+
+def test_large_zip_is_checked_quickly():
+    data = make_zip(*[f"{i}.txt" for i in range(30_000)])
+    e = parse_email(make_email("a@x.com", attachments=[("a.zip", data)]))
+    start = time.perf_counter()
+    assert check_attachments(e) == []
+    assert time.perf_counter() - start < 3

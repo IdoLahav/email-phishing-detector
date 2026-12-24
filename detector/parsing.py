@@ -34,6 +34,7 @@ class Attachment:
     filename: str
     content_type: str
     data: bytes
+    other_names: list[str]  # different names that the email gives to the same file
 
 
 @dataclass
@@ -177,6 +178,14 @@ def is_body(part) -> bool:
     return is_text and part.get_content_disposition() != "attachment"
 
 
+def make_attachment(part) -> Attachment:
+    """Collect the names, the type and the content of an attached file."""
+    names = [part.get_filename(), part.get_param("name"),
+             part.get_param("other filename", header="content-disposition"), part.get_param("other name")]
+    first, *others = dict.fromkeys(decode_words(name) for name in names if name) or [""]
+    return Attachment(first, part.get_content_type(), part.get_payload(decode=True) or b"", others)
+
+
 def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     """Collect text, links and attachments from all parts, including forwarded emails."""
     texts, links, attachments = [], [], []
@@ -185,8 +194,7 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
             continue
         # A part with a filename can be both a file and body text, so that neither hides the other.
         if is_file(part) or not is_body(part):
-            data = part.get_payload(decode=True) or b""
-            attachments.append(Attachment(decode_words(part.get_filename() or ""), part.get_content_type(), data))
+            attachments.append(make_attachment(part))
         if not is_body(part):
             continue
         content = decode_part(part)

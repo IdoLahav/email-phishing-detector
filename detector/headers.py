@@ -135,6 +135,8 @@ def read_parameters(text: str) -> dict[str, str]:
             if is_coded and index == 0 and value.count("'") >= 2:
                 charset, _, value = value.split("'", 2)
             data += unquote_to_bytes(value) if is_coded else value.encode()
+        if name in values:  # mail programs do not agree on which of the two to use, so keep both
+            values["other " + name] = values[name]
         values[name] = decode_bytes(data, charset or "utf-8")
     return values
 

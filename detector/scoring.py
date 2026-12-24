@@ -23,6 +23,13 @@ POINTS = {
     "wording_request": 10,
     "wording_pressure": 10,
     "wording_request_with_pressure": 30,
+    "file_double_extension": 60,
+    "file_reversed_name": 60,
+    "file_disguised_program": 60,
+    "file_runs_code": 35,
+    "file_macros": 20,
+    "file_html": 20,
+    "file_locked_zip": 20,
 }
 
 
