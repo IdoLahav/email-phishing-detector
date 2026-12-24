@@ -167,7 +167,7 @@ def decode_part(part) -> str:
 
 def is_file(part) -> bool:
     """Tell whether the sender marked a part as an attached file."""
-    return part.get_content_disposition() == "attachment" or bool(part.get_filename())
+    return part.get_content_disposition() == "attachment" or bool(part.file_names())
 
 
 def is_body(part) -> bool:
@@ -180,9 +180,7 @@ def is_body(part) -> bool:
 
 def make_attachment(part) -> Attachment:
     """Collect the names, the type and the content of an attached file."""
-    names = [part.get_filename(), part.get_param("name"),
-             part.get_param("other filename", header="content-disposition"), part.get_param("other name")]
-    first, *others = dict.fromkeys(decode_words(name) for name in names if name) or [""]
+    first, *others = part.file_names() or [""]
     return Attachment(first, part.get_content_type(), part.get_payload(decode=True) or b"", others)
 
 
@@ -191,6 +189,8 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     texts, links, attachments = [], [], []
     for part in message.walk():
         if part.is_multipart():  # a container: walk() visits what is inside it
+            if is_file(part):  # such as a forwarded email, which has a name of its own
+                attachments.append(make_attachment(part))
             continue
         # A part with a filename can be both a file and body text, so that neither hides the other.
         if is_file(part) or not is_body(part):

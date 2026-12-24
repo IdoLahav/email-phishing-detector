@@ -47,8 +47,17 @@ class SafeMessage(email.message.EmailMessage):
         """Return one detail of a header. Python calls this to find the boundary, the charset and the filename."""
         for name, value in self.raw_items():
             if name.lower() == header.lower():
-                return read_parameters(header_text(value)).get(param, failobj)
+                return read_parameters(header_text(value)).get(param, [failobj])[0]
         return failobj
+
+    def file_names(self) -> list[str]:
+        """Return every different name that the email gives to this part as a file."""
+        names = []
+        for header, value in self.raw_items():
+            if header.lower() in ("content-disposition", "content-type"):
+                details = read_parameters(header_text(value))
+                names += details.get("filename", []) + details.get("name", [])
+        return list(dict.fromkeys(decode_words(name) for name in names if name))
 
 
 def clean_spaces(text: str) -> str:
@@ -111,8 +120,11 @@ def read_type(text: str) -> str:
 
 
 @functools.lru_cache(maxsize=100)  # Python asks for the same header several times
-def read_parameters(text: str) -> dict[str, str]:
-    """Read details such as: ; charset=utf-8; filename="a.pdf". A long one can be split into numbered pieces."""
+def read_parameters(text: str) -> dict[str, list[str]]:
+    """Read details such as: ; charset=utf-8; filename="a.pdf". A long one can be split into numbered pieces.
+
+    A detail can be given more than once, and mail programs do not agree on which one to use, so all are kept.
+    """
     text = remove_comments(text)
     values, pieces = {}, {}
     for match in PARAMETER.finditer(text):
@@ -123,7 +135,7 @@ def read_parameters(text: str) -> dict[str, str]:
         elif name in ("boundary", "charset"):
             value = re.split(r"[\s(]", value)[0]
         if not star:
-            values.setdefault(name, value)
+            values.setdefault(name, []).append(value)
         else:  # filename*0*=utf-8''%D7%A9 : the piece number, and a last star if the piece is coded
             digits = number.rstrip("*")[:4]
             position = int(digits) if digits.isdecimal() else 0
@@ -135,9 +147,7 @@ def read_parameters(text: str) -> dict[str, str]:
             if is_coded and index == 0 and value.count("'") >= 2:
                 charset, _, value = value.split("'", 2)
             data += unquote_to_bytes(value) if is_coded else value.encode()
-        if name in values:  # mail programs do not agree on which of the two to use, so keep both
-            values["other " + name] = values[name]
-        values[name] = decode_bytes(data, charset or "utf-8")
+        values.setdefault(name, []).insert(0, decode_bytes(data, charset or "utf-8"))
     return values
 
 

@@ -1,10 +1,11 @@
 """Check 4: risky attachments. Files are never run or unpacked: only names and marks in the content are read."""
 import io
+import re
 import struct
 import unicodedata
 import zipfile
 
-from detector.headers import remove_invisible
+from detector.headers import clean_spaces, remove_invisible
 from detector.parsing import Attachment, Email
 from detector.scoring import POINTS, Signal
 
@@ -19,15 +20,25 @@ MACRO_FILES = {"docm", "dotm", "xlsm", "xltm", "xlam", "xlsb", "pptm", "potm", "
 WEB_PAGES = {"html", "htm", "shtml", "xhtml", "mht", "mhtml"}
 REVERSING_MARKS = {"\u202e", "\u202d"}  # they make "fdp.exe" look like "exe.pdf"
 PROGRAM_STARTS = (b"MZ", b"\x7fELF")  # the first bytes of a Windows or Linux program
+ACTIVE_PICTURE = re.compile(rb"<script|[\s\"'/]on[a-z]+\s*=|javascript:", re.IGNORECASE)  # code in an SVG picture
+MAX_NAME_LENGTH = 300  # only the end of a longer name is checked
+MAX_SHOWN_LENGTH = 100
 OLD_OFFICE_START = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 OLD_OFFICE_MACROS = "_VBA_PROJECT".encode("utf-16-le")
 ZIP_ERRORS = (zipfile.BadZipFile, struct.error, OSError, ValueError, LookupError, OverflowError, NotImplementedError)
 
 
+def visible(name: str) -> str:
+    """Return a file name as the reader sees it, without control characters and long runs of spaces."""
+    return clean_spaces("".join(letter for letter in remove_invisible(name)
+                                if letter.isspace() or unicodedata.category(letter) != "Cc"))
+
+
 def endings(filename: str) -> list[str]:
     """Return the endings of a file name in lower case: "Invoice.PDF.exe" gives ["pdf", "exe"]."""
-    name = unicodedata.normalize("NFKC", remove_invisible(filename)).lower()
-    return [part.strip() for part in name.rstrip(". ").split(".")[1:]]  # Windows ignores dots and spaces at the end
+    name = visible(filename).rstrip(". ")[-MAX_NAME_LENGTH:]  # Windows ignores dots and spaces at the end
+    name = unicodedata.normalize("NFKC", name).lower().rstrip(". ")
+    return [part.strip() for part in name.split(".")[1:]]
 
 
 def name_sign(filename: str) -> str | None:
@@ -48,16 +59,23 @@ def has_macros(data: bytes) -> bool:
     return is_new_office or (data.startswith(OLD_OFFICE_START) and OLD_OFFICE_MACROS in data)
 
 
+def is_program(data: bytes) -> bool:
+    """Tell whether a file is a program. A text can also start with "MZ", but it has no zero bytes."""
+    return data.startswith(PROGRAM_STARTS) and b"\x00" in data[:1000]
+
+
 def content_sign(attachment: Attachment) -> str | None:
     """Return the id of a sign in the content of a file, or None."""
+    data = attachment.data
     ending = (endings(attachment.filename) or [""])[-1]
-    if attachment.data.startswith(PROGRAM_STARTS) and ending not in RUNS_CODE:
+    if is_program(data) and ending not in RUNS_CODE:
         return "file_disguised_program"
-    if has_macros(attachment.data):
+    if has_macros(data):
         return "file_macros"
     is_page = not ending and attachment.content_type == "text/html"
-    has_script = ending == "svg" and b"<script" in attachment.data.lower()
-    return "file_html" if is_page or has_script else None
+    is_picture = ending == "svg" or attachment.content_type == "image/svg+xml"
+    is_active = is_picture and ACTIVE_PICTURE.search(data.replace(b"\x00", b""))  # UTF-16 text has zero bytes
+    return "file_html" if is_page or is_active else None
 
 
 def read_zip(data: bytes) -> tuple[list[str], bool]:
@@ -71,6 +89,13 @@ def read_zip(data: bytes) -> tuple[list[str], bool]:
     return [file.filename for file in files], any(file.flag_bits & 1 for file in files)
 
 
+def short(name: str) -> str:
+    """Prepare a file name for a reason: visible letters only, and not too long."""
+    name = visible(name) or "without a name"
+    half = MAX_SHOWN_LENGTH // 2
+    return name if len(name) <= MAX_SHOWN_LENGTH else f"{name[:half]}...{name[-half:]}"
+
+
 def explain(sign: str, name: str) -> str:
     """Describe a sign in a file for the reader."""
     return {
@@ -79,7 +104,7 @@ def explain(sign: str, name: str) -> str:
         "file_disguised_program": f"The file {name} is really a program.",
         "file_runs_code": f"The file {name} can run code on the computer.",
         "file_macros": f"The Office document {name} can contain macros, which are small programs.",
-        "file_html": f"The file {name} is a web page, which can show a fake login form.",
+        "file_html": f"The file {name} is a web page or a picture with code, which can show a fake login form.",
         "file_locked_zip": f"The ZIP file {name} has a password, so antivirus programs cannot look inside.",
     }[sign]
 
@@ -88,15 +113,19 @@ def attachment_signal(attachment: Attachment) -> Signal | None:
     """Return the strongest sign in one attached file, or None."""
     names = [attachment.filename, *attachment.other_names]
     inside, is_locked = read_zip(attachment.data)
-    found = [(name_sign(name), name) for name in names] + [(content_sign(attachment), names[0])]
-    found += [(name_sign(name), f"{name} inside {names[0]}") for name in inside]
+    # Every sign that was found, as (sign, name of the file, whether it is inside the ZIP).
+    found = [(name_sign(name), name, False) for name in names]
+    found.append((content_sign(attachment), names[0], False))
     if is_locked:
-        found.append(("file_locked_zip", names[0]))
-    found = [(sign, name) for sign, name in found if sign]
+        found.append(("file_locked_zip", names[0], False))
+    found += [(sign, name, True) for name in inside
+              if (sign := name_sign(name)) and POINTS[sign] >= POINTS["file_runs_code"]]  # only programs
+    found = [item for item in found if item[0]]
     if not found:
         return None
-    sign, name = max(found, key=lambda item: POINTS[item[0]])
-    return Signal(sign, "attachments", explain(sign, remove_invisible(name).strip() or "without a name"))
+    sign, name, is_inside = max(found, key=lambda item: POINTS[item[0]])
+    shown = f"{short(name)} inside {short(names[0])}" if is_inside else short(name)
+    return Signal(sign, "attachments", explain(sign, shown))
 
 
 def check_attachments(email: Email) -> list[Signal]:

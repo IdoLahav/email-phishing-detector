@@ -6,6 +6,7 @@ import email.policy
 import io
 import json
 import time
+import tracemalloc
 import zipfile
 from email.message import EmailMessage
 
@@ -944,14 +945,17 @@ OLD_OFFICE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
     ("INVOICE.PDF.EXE", b"MZ", "file_double_extension"),
     ("invoice.pdf.exe. ", b"MZ", "file_double_extension"),  # Windows ignores the end
     ("invoice\u202efdp.exe", b"MZ", "file_reversed_name"),
-    ("invoice.pdf", b"MZ\x90", "file_disguised_program"),
-    ("invoice", b"MZ\x90", "file_disguised_program"),
+    ("invoice.pdf", b"MZ\x90\x00", "file_disguised_program"),
+    ("invoice", b"MZ\x90\x00", "file_disguised_program"),
     ("run.js", b"hi", "file_runs_code"), ("setup.exe", b"MZ", "file_runs_code"), ("setup.v2.exe", b"MZ", "file_runs_code"),
     ("run.j\u200bs", b"hi", "file_runs_code"), ("disk.iso", b"hi", "file_runs_code"),
     ("report.docm", b"hi", "file_macros"), ("report.doc", OLD_OFFICE + "_VBA_PROJECT".encode("utf-16-le"), "file_macros"),
     ("report.doc", make_zip("word/vbaProject.bin"), "file_macros"),
     ("login.html", b"hi", "file_html"), ("invoice.pdf.htm", b"hi", "file_html"),
     ("logo.svg", b"<svg><SCRIPT>1</SCRIPT></svg>", "file_html"),
+    ("logo.svg", b"<svg onload = 'x()'>", "file_html"), ("logo.svg", "<svg><script>".encode("utf-16"), "file_html"),
+    ("run.exe\x01", b"MZ", "file_runs_code"), ("run.exe" + "\u200b" * 500 + " " * 500, b"MZ", "file_runs_code"),
+    ("invoice.pdf" + " " * 500 + ".exe", b"MZ", "file_double_extension"),
     ("a.zip", make_zip("a.txt", locked=True), "file_locked_zip"),
     ("a.dat", make_zip("a.txt", locked=True), "file_locked_zip"),
     ("a.zip", make_zip("docs/a.txt", "docs/invoice.pdf.exe"), "file_double_extension"),
@@ -966,6 +970,7 @@ def test_risky_attachments(filename, data, expected):
     ("a.zip", make_zip("a.txt")[:-9]), ("a.zip", b"PK\x03\x04"), ("a.zip", b""), ("logo.svg", b"<svg/>"),
     ("report.doc", OLD_OFFICE), ("photo.jpg", b"\xff\xd8"), ("קורות חיים.pdf", b"%PDF"), ("חשבונית\u200f.pdf", b"%PDF"),
     ("invite.ics", b"BEGIN:VCALENDAR"), ("README", b"hi"),
+    ("list.csv", b"MZ,Mozambique"), ("book.epub", make_zip("a.xhtml", "b.html")), ("logo.svg", b"<svg><path id='only'/></svg>"),
 ])
 def test_ordinary_attachments(filename, data):
     assert file_ids(filename, data) == []
@@ -975,6 +980,11 @@ def test_ordinary_attachments(filename, data):
     "Content-Disposition: attachment; filename=a.pdf; filename*=utf-8''run.exe",
     "Content-Disposition: attachment; filename=run.exe; filename*=utf-8''a.pdf",
     "Content-Type: application/pdf; name=run.exe\r\nContent-Disposition: attachment; filename=a.pdf",
+    "Content-Disposition: attachment; filename=a.pdf; filename=run.exe",
+    "Content-Disposition: attachment; filename=a.pdf\r\nContent-Disposition: attachment; filename=run.exe",
+    "Content-Type: message/rfc822\r\nContent-Disposition: attachment; filename=run.exe",
+    "Content-Type: message/rfc822; name=run.exe", "Content-Type: message/delivery-status; name=run.exe",
+    "Content-Type: message/global; name=a.eml; name=run.exe",
 ])
 def test_every_name_of_a_file_is_checked(headers):
     e = parse_email(f"From: a@x.com\r\n{headers}\r\n\r\nhi".encode())
@@ -1149,3 +1159,34 @@ def test_samples(name, attack):
     r = analyze(raw, network=False)
     assert r.attack == attack
     assert r.score >= 60 if attack else r.score < 30
+
+
+def test_unnamed_picture_with_a_script_is_found():
+    e = parse_email(b"From: a@x.com\r\nContent-Type: image/svg+xml\r\n\r\n<svg onload='x()'>")
+    assert [signal.id for signal in check_attachments(e)] == ["file_html"]
+
+
+def test_forwarded_email_is_still_read():
+    e = parse_email(b"From: a@x.com\r\nContent-Type: message/rfc822; name=a.eml\r\n\r\n"
+                    b"From: b@y.com\r\n\r\nhttp://192.0.2.1/")
+    assert [link.host for link in e.links] == ["192.0.2.1"] and check_attachments(e) == []
+
+
+def test_long_names_do_not_fill_the_memory():
+    data = make_zip(*[f"{i}.txt" for i in range(3_000)], "run.vbs")
+    e = parse_email(make_email("a@x.com", attachments=[("a.zip", data)]))
+    e.attachments[0].filename = "a" * 90_000 + ".zip"
+    tracemalloc.start()
+    signal = check_attachments(e)[0]
+    used = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert used < 20_000_000
+    assert "run.vbs" in signal.reason and len(signal.reason) < 400
+
+
+def test_long_names_inside_a_zip_are_checked_quickly():
+    data = make_zip(*[f"{i}" + "\ufdfa" * 21_000 for i in range(30)])
+    e = parse_email(make_email("a@x.com", attachments=[("a.zip", data)]))
+    start = time.perf_counter()
+    check_attachments(e)
+    assert time.perf_counter() - start < 0.7
