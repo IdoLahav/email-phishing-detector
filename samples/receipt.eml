@@ -1,0 +1,25 @@
+From: "Book Corner" <orders@bookcorner.example>
+To: you@example.com
+Subject: =?utf-8?b?15TXp9eR15zXlCDXqdec15og15zXlNeW157XoNeU?= 1182
+Date: Thu, 24 Dec 2026 09:00:00 +0200
+Authentication-Results: mx.example.com; dmarc=pass
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============0669418752195361917=="
+
+--===============0669418752195361917==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: base64
+
+16nXnNeV150sCgrXqteV15PXlCDXotecINeU16fXoNeZ15nXlC4g15TXqtep15zXldedINeU16rX
+p9eR15wg15XXlNeU15bXnteg15Qg16rXmdep15zXlyDXnteX16guCtek16jXmNeZINeU15TXltee
+16DXlDogaHR0cHM6Ly93d3cuYm9va2Nvcm5lci5leGFtcGxlL29yZGVycy8xMTgyCg==
+
+--===============0669418752195361917==
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="receipt_1182.pdf"
+MIME-Version: 1.0
+
+JVBERi0xLjQgc2FtcGxl
+
+--===============0669418752195361917==--

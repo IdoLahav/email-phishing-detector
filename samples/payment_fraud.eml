@@ -1,0 +1,17 @@
+From: "Dana Levi, CEO" <dana.levi@mail-office.example>
+To: you@example.com
+Subject: Quick favor
+Date: Thu, 24 Dec 2026 09:00:00 +0200
+Reply-To: dana.levi.ceo@private-inbox.example
+Authentication-Results:
+ mx.example.com; dmarc=fail header.from=mail-office.example
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Hi,
+
+I am in a meeting and need this done quietly. Please transfer the payment to =
+the new bank account within 2 hours, and don't tell anyone until I am back.
+
+Dana

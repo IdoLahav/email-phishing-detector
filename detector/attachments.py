@@ -96,7 +96,7 @@ def attachment_signal(attachment: Attachment) -> Signal | None:
     if not found:
         return None
     sign, name = max(found, key=lambda item: POINTS[item[0]])
-    return Signal(sign, "attachment", explain(sign, remove_invisible(name).strip() or "without a name"))
+    return Signal(sign, "attachments", explain(sign, remove_invisible(name).strip() or "without a name"))
 
 
 def check_attachments(email: Email) -> list[Signal]:

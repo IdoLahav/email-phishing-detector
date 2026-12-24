@@ -11,12 +11,15 @@ from email.message import EmailMessage
 
 import pytest
 
-from detector import names, parsing, sender
+import detector
+from detector import analyze, names, parsing, sender
+from detector.__main__ import main
 from detector.attachments import check_attachments
 from detector.headers import InvalidEmail
 from detector.links import check_links
 from detector.names import find_impersonated_org, has_mixed_letters, registered_domain
 from detector.parsing import parse_email
+from detector.scoring import Signal, score_signals, verdict_for
 from detector.sender import check_sender, domain_age_days
 from detector.wording import check_wording
 
@@ -996,3 +999,153 @@ def test_large_zip_is_checked_quickly():
     start = time.perf_counter()
     assert check_attachments(e) == []
     assert time.perf_counter() - start < 3
+
+
+def test_unlisted_company_example():
+    raw = make_email('"Gal Insurance" <service@client-update.top>', reply_to="collect@another.net",
+                     body="הפוליסה תבוטל היום. הזן סיסמה: http://192.0.2.10/login")
+    r = analyze(raw, network=False)
+    assert (r.score, r.verdict, r.attack) == (95, "Likely phishing", "Credential theft")
+
+
+def test_same_deception_counts_once():
+    r = analyze(make_email('"PayPal" <a@paypa1.com>', body="https://paypa1.com"), network=False)
+    assert r.score == 35
+
+
+def test_same_sign_counts_once():
+    signals = [Signal("link_ip", "link", "first"), Signal("link_ip", "link", "second"), Signal("link_http", "link", "x")]
+    score, counted = score_signals(signals)
+    assert score == 40 and [signal.reason for signal in counted] == ["first", "x"]
+
+
+def test_strongest_sign_of_one_deception_is_kept():
+    weak, strong = Signal("link_http", "link", "weak", "same"), Signal("link_ip", "link", "strong", "same")
+    assert score_signals([weak, strong]) == (35, [strong])
+
+
+def test_score_stops_at_100_and_strongest_reason_is_first():
+    ids = ["link_ip", "file_reversed_name", "link_at_sign"]
+    score, counted = score_signals([Signal(id, "x", id) for id in ids])
+    assert score == 100 and counted[0].id == "file_reversed_name"
+
+
+@pytest.mark.parametrize("score, verdict", [
+    (0, "No significant suspicion found"), (29, "No significant suspicion found"),
+    (30, "Suspicious, worth checking"), (59, "Suspicious, worth checking"),
+    (60, "Likely phishing"), (100, "Likely phishing"),
+])
+def test_verdict_boundaries(score, verdict):
+    assert verdict_for(score) == verdict
+
+
+def test_wording_alone_is_only_suspicious():
+    r = analyze("Confirm your password within 24 hours".encode(), network=False)
+    assert (r.score, r.verdict) == (30, "Suspicious, worth checking")
+    assert r.advice == "Verify with the sender through a channel you already trust."
+
+
+def test_body_only_lists_what_was_not_checked():
+    r = analyze(b"hello there", network=False)
+    assert {"Sender", "Attachments"} <= set(r.not_checked)
+    assert r.attack is None and r.advice == "No action needed, but stay alert."
+
+
+@pytest.mark.parametrize("sender, body, attachments, attack", [
+    ("a@x.com", "hi", [("run.js", b"hi")], "Malicious attachment"),
+    ("a@x.com", "hi", [("a.docm", b"hi")], None),
+    ('"PayPal" <a@x.com>', "Confirm your password", [("run.js", b"hi")], "Malicious attachment"),
+    ("a@x.com", "Confirm your password http://192.0.2.1/", [], "Credential theft"),
+    ("a@x.com", "Confirm your password http://bit.ly/a", [], None),
+    ("a@x.com", "Buy gift cards today, it is urgent", [], "Payment fraud"),
+    ('"PayPal" <a@x.com>', "Buy gift cards", [], "Payment fraud"),
+    ("a@x.com", "Buy gift cards", [], None),
+    ('"PayPal" <a@x.com>', "hi", [], "Impersonation"),
+    ("a@x.com", "http://paypa1.com", [], None),
+])
+def test_attack_name(sender, body, attachments, attack):
+    assert analyze(make_email(sender, body=body, attachments=attachments), network=False).attack == attack
+
+
+def test_missing_authentication_is_not_checked():
+    assert "Sender authentication" in analyze(make_email("a@x.com"), network=False).not_checked
+    r = analyze(make_email("a@x.com", auth="mx.x.com; dmarc=pass"), network=False)
+    assert "Sender authentication" not in r.not_checked
+
+
+@pytest.mark.parametrize("age, is_new, is_checked", [(30, True, True), (31, False, True), (None, False, False)])
+def test_new_domain(monkeypatch, age, is_new, is_checked):
+    monkeypatch.setattr(sender, "domain_age_days", lambda domain: age)
+    r = analyze(make_email("a@mail.x.com"))
+    assert ("sender_new_domain" in {signal.id for signal in r.signals}) == is_new
+    assert ("Domain age" not in r.not_checked) == is_checked
+
+
+def test_domain_age_is_not_checked_offline(monkeypatch):
+    monkeypatch.setattr(sender, "domain_age_days", lambda domain: pytest.fail("used the network"))
+    assert "Domain age" in analyze(make_email("a@x.com"), network=False).not_checked
+
+
+def test_sender_flagged_before():
+    asked = []
+    r = analyze(make_email("A@X.com"), network=False, flagged_before=lambda address: asked.append(address) or True)
+    assert (r.score, asked) == (20, ["a@x.com"])
+    assert analyze(make_email("a@x.com"), network=False, flagged_before=lambda address: False).score == 0
+
+
+def test_failing_check_does_not_stop_the_others(monkeypatch):
+    def fail(email):
+        raise RuntimeError("broken")
+    monkeypatch.setitem(detector.CHECKS, "Links", fail)
+    r = analyze(make_email("a@x.com", body="Confirm your password http://192.0.2.1/"), network=False)
+    assert "Links" in r.not_checked and r.score == 10
+
+
+def test_unreadable_sender_is_not_checked():
+    r = analyze(b"From: \r\nSubject: hi\r\n\r\nhello", network=False)
+    assert "Sender" in r.not_checked
+
+
+def test_result_as_dictionary():
+    result = analyze(make_email("a@x.com", body="Confirm your password"), network=False).to_dict()
+    assert result["signals"][0].keys() == {"id", "category", "points", "reason"}
+    assert json.loads(json.dumps(result))["score"] == 10
+
+
+def test_command_line(tmp_path, capsys):
+    path = tmp_path / "mail.eml"
+    path.write_bytes(make_email("a@x.com", subject="Hi", body="הזן סיסמה תוך 24 שעות"))
+    assert main([str(path), "--offline"]) == 0
+    output = capsys.readouterr().out
+    for text in ("30", "Suspicious, worth checking", "הזן", "Verify with the sender", "Domain age"):
+        assert text in output
+    assert output.index("Not checked") < output.index("Reasons")
+
+
+def test_command_line_removes_terminal_codes(tmp_path, capsys):
+    path = tmp_path / "mail.eml"
+    path.write_bytes(b"From: a@x.com\r\nSubject: a\x1b[2Jb\r\n\r\nhi")
+    main([str(path), "--offline"])
+    assert "\x1b" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("content", [None, b"", b"\x00\x01"])
+def test_command_line_with_a_bad_file(tmp_path, capsys, content):
+    path = tmp_path / "mail.eml"
+    if content is not None:
+        path.write_bytes(content)
+    assert main([str(path)]) == 2
+    output = capsys.readouterr()
+    assert output.out == "" and len(output.err.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize("name, attack", [
+    ("unlisted_company", "Credential theft"), ("payment_fraud", "Payment fraud"),
+    ("disguised_file", "Malicious attachment"), ("hebrew_bank", "Credential theft"),
+    ("newsletter", None), ("receipt", None),
+])
+def test_samples(name, attack):
+    raw = (names.DATA_DIR.parent / "samples" / f"{name}.eml").read_bytes()
+    r = analyze(raw, network=False)
+    assert r.attack == attack
+    assert r.score >= 60 if attack else r.score < 30

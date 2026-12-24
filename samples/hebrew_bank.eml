@@ -1,0 +1,26 @@
+From: =?utf-8?b?15HXoNenINec15DXldee15k=?= <info@leumi-bank.example>
+To: you@example.com
+Subject: =?utf-8?b?15TXldeT16LXlCDXk9eX15XXpNeU?=
+Date: Thu, 24 Dec 2026 09:00:00 +0200
+Authentication-Results: mx.example.com; dmarc=none
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============6050787489384833381=="
+
+--===============6050787489384833381==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: base64
+
+15fXqdeR15XXoNeaINeZ15nXl9eh150g16rXldeaIDI0INep16LXldeqLiDXnNeQ15nXnteV16og
+15TXl9ep15HXldefINeZ16kg15zXlNeZ15vXoNehINec16fXmdep15XXqC4K
+
+--===============6050787489384833381==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: base64
+MIME-Version: 1.0
+
+PGRpdiBkaXI9InJ0bCI+PHA+15fXqdeR15XXoNeaINeZ15nXl9eh150g16rXldeaIDI0INep16LX
+ldeqLjwvcD48cD7XnNeQ15nXnteV16og15TXl9ep15HXldefOiA8YSBocmVmPSJodHRwczovL3Nl
+Y3VyZS1jaGVjay5leGFtcGxlL2xvZ2luIj53d3cubGV1bWkuY28uaWw8L2E+PC9wPjwvZGl2Pgo=
+
+--===============6050787489384833381==--

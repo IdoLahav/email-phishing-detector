@@ -1,0 +1,27 @@
+From: "Accounts" <accounts@supplier.example>
+To: you@example.com
+Subject: Invoice 4471
+Date: Thu, 24 Dec 2026 09:00:00 +0200
+Authentication-Results: mx.example.com; dmarc=pass
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============0153799938883812716=="
+
+--===============0153799938883812716==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Hello,
+
+Please open the attached invoice.
+
+Thanks
+
+--===============0153799938883812716==
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="invoice_4471.pdf.exe"
+MIME-Version: 1.0
+
+TVogaGFybWxlc3Mgc2FtcGxlLCBub3QgYSByZWFsIHByb2dyYW0=
+
+--===============0153799938883812716==--

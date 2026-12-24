@@ -37,7 +37,7 @@ POINTS = {
 class Signal:
     """One suspicious sign found in the email."""
     id: str
-    category: str
+    category: str  # links, sender, wording or attachments
     reason: str
     key: str = ""  # signs about the same deception share a key, so that it is counted once
     tags: set[str] = field(default_factory=set)  # what the text asks for, as in REQUESTS
@@ -50,3 +50,54 @@ class Signal:
     def points(self) -> int:
         """Return how much this sign adds to the score."""
         return POINTS[self.id]
+
+
+# Signs that someone pretends to be another sender.
+IMPERSONATION = {"sender_impersonation", "sender_mixed_letters", "sender_name_has_other_address", "sender_dmarc_fail"}
+ADVICE = {
+    "Malicious attachment": "Do not open the attached file.",
+    "Credential theft": "Do not use the link. Open the site yourself and sign in there.",
+    "Payment fraud": "Do not pay. Call the sender on a phone number you already know.",
+    "Impersonation": "Do not reply. Contact the organization directly.",
+}
+
+
+def score_signals(signals: list[Signal]) -> tuple[int, list[Signal]]:
+    """Return the score, up to 100, and the signs that were counted, strongest first.
+
+    Signs with the same key describe the same deception, so only the strongest of them is counted.
+    """
+    counted = {}
+    for signal in sorted(signals, key=lambda signal: -signal.points):
+        counted.setdefault(signal.key, signal)
+    return min(100, sum(signal.points for signal in counted.values())), list(counted.values())
+
+
+def verdict_for(score: int) -> str:
+    """Return the conclusion for a score."""
+    if score >= 60:
+        return "Likely phishing"
+    return "Suspicious, worth checking" if score >= 30 else "No significant suspicion found"
+
+
+def name_attack(signals: list[Signal]) -> str | None:
+    """Return the name of the known attack that the signs fit, or None."""
+    ids = {signal.id for signal in signals}
+    asks_for = set().union(*(signal.tags for signal in signals))
+    strong = {signal.category for signal in signals if signal.points >= 20}
+    if any(signal.category == "attachments" and signal.points >= 35 for signal in signals):
+        return "Malicious attachment"
+    if "credentials" in asks_for and strong & {"sender", "links"}:
+        return "Credential theft"
+    if "money" in asks_for and ("wording_request_with_pressure" in ids or "sender" in strong):
+        return "Payment fraud"
+    return "Impersonation" if ids & IMPERSONATION else None
+
+
+def advice_for(score: int, attack: str | None) -> str:
+    """Return what the reader should do."""
+    if attack:
+        return ADVICE[attack]
+    if score >= 30:
+        return "Verify with the sender through a channel you already trust."
+    return "No action needed, but stay alert."
