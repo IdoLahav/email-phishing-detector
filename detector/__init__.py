@@ -12,8 +12,8 @@ from detector.wording import check_wording
 
 NEW_DOMAIN_DAYS = 30
 CHECKS = {
+    "Sender": sender.check_sender,  # first, so that a deception in both the sender and a link counts as the sender's
     "Links": check_links,
-    "Sender": sender.check_sender,
     "Wording": check_wording,
     "Attachments": check_attachments,
 }

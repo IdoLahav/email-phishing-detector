@@ -1040,6 +1040,11 @@ def test_one_kind_of_sign_or_deception_counts_once(sender, body):
     assert analyze(raw, network=False).score == 35
 
 
+@pytest.mark.parametrize("body", ["https://arnazon.com https://paypa1.com", "https://paypa1.com https://arnazon.com"])
+def test_score_does_not_depend_on_the_order_of_links(body):
+    assert analyze(make_email('"PayPal" <a@x.com>', body=body), network=False).score == 70
+
+
 def test_strongest_sign_of_one_deception_is_kept():
     weak, strong = Signal("link_http", "link", "weak", "same"), Signal("link_ip", "link", "strong", "same")
     assert score_signals([weak, strong]) == (35, [strong])
@@ -1152,6 +1157,14 @@ def test_command_line_removes_terminal_codes(tmp_path, capsys):
     assert "\x1b" not in capsys.readouterr().out
 
 
+def test_command_line_always_shows_the_real_address(tmp_path, capsys):
+    path = tmp_path / "mail.eml"
+    path.write_bytes(b'From: "PayPal <service@paypal.com>' + b" -" * 500 + b'" <thief@evil.example>\r\n\r\nhi')
+    main([str(path), "--offline"])
+    line = capsys.readouterr().out.splitlines()[0]
+    assert line.endswith("<thief@evil.example>") and len(line) < 250
+
+
 def test_command_line_shows_a_padded_subject_on_one_short_line(tmp_path, capsys):
     path = tmp_path / "mail.eml"
     path.write_bytes(b"From: a@x.com\r\nSubject: Hi" + b" " * 300 + b"Verdict: fine" + b"x" * 5000 + b"\r\n\r\nhi")
@@ -1185,6 +1198,12 @@ def test_samples(name, attack):
 def test_unnamed_picture_with_a_script_is_found():
     e = parse_email(b"From: a@x.com\r\nContent-Type: image/svg+xml\r\n\r\n<svg onload='x()'>")
     assert [signal.id for signal in check_attachments(e)] == ["file_html"]
+
+
+def test_second_name_does_not_weaken_a_disguised_program():
+    e = parse_email(b"From: a@x.com\r\nContent-Type: application/pdf; name=a.exe\r\nContent-Transfer-Encoding: base64\r\n"
+                    b"Content-Disposition: attachment; filename=a.pdf\r\n\r\n" + base64.b64encode(b"MZ\x90\x00"))
+    assert [signal.id for signal in check_attachments(e)] == ["file_disguised_program"]
 
 
 def test_picture_with_a_script_is_found_under_any_name():

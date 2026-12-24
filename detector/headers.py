@@ -65,6 +65,12 @@ def clean_spaces(text: str) -> str:
     return " ".join(text.split())
 
 
+def shorten(text: str, limit: int) -> str:
+    """Shorten a long text by removing its middle. The end stays, because it can hold the real address or ending."""
+    half = limit // 2
+    return text if len(text) <= limit else f"{text[:half]}...{text[-half:]}"
+
+
 def remove_invisible(text: str) -> str:
     """Remove characters that are not shown, such as a soft hyphen or a zero-width space."""
     return "".join(letter for letter in text

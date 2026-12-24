@@ -5,7 +5,7 @@ import struct
 import unicodedata
 import zipfile
 
-from detector.headers import clean_spaces, remove_invisible
+from detector.headers import clean_spaces, remove_invisible, shorten
 from detector.parsing import Attachment, Email
 from detector.scoring import POINTS, Signal
 
@@ -71,7 +71,7 @@ def content_sign(attachment: Attachment) -> str | None:
     """Return the id of a sign in the content of a file, or None."""
     data = attachment.data
     last_endings = {(endings(name) or [""])[-1] for name in [attachment.filename, *attachment.other_names]}
-    if is_program(data) and not last_endings & RUNS_CODE:
+    if is_program(data) and last_endings - RUNS_CODE:  # at least one of its names hides that
         return "file_disguised_program"
     if has_macros(data):
         return "file_macros"
@@ -94,9 +94,7 @@ def read_zip(data: bytes) -> tuple[list[str], bool]:
 
 def short(name: str) -> str:
     """Prepare a file name for a reason: visible letters only, and not too long."""
-    name = visible(name) or "without a name"
-    half = MAX_SHOWN_LENGTH // 2
-    return name if len(name) <= MAX_SHOWN_LENGTH else f"{name[:half]}...{name[-half:]}"
+    return shorten(visible(name), MAX_SHOWN_LENGTH) or "without a name"
 
 
 def explain(sign: str, name: str) -> str:

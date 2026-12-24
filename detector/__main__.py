@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from detector import Result, analyze
-from detector.headers import InvalidEmail, clean_spaces
+from detector.headers import InvalidEmail, clean_spaces, shorten
 
 MAX_SHOWN_LENGTH = 200
 
@@ -16,8 +16,7 @@ def printable(text: str) -> str:
 
 def short(text: str) -> str:
     """Shorten a text from the email, so that it cannot fill the screen and look like part of the summary."""
-    text = clean_spaces(printable(text))
-    return text if len(text) <= MAX_SHOWN_LENGTH else text[:MAX_SHOWN_LENGTH] + "..."
+    return shorten(clean_spaces(printable(text)), MAX_SHOWN_LENGTH)
 
 
 def summary(result: Result) -> str:
