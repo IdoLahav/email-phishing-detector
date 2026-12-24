@@ -1,4 +1,4 @@
-"""Tests for detector.py."""
+"""Tests for the detector."""
 import base64
 import datetime
 import email
@@ -10,9 +10,13 @@ from email.message import EmailMessage
 
 import pytest
 
-import detector
-from detector import (InvalidEmail, check_links, check_sender, check_wording, domain_age_days, find_impersonated_org,
-                      has_mixed_letters, parse_email, registered_domain)
+from detector import names, parsing, sender
+from detector.headers import InvalidEmail
+from detector.links import check_links
+from detector.names import find_impersonated_org, has_mixed_letters, registered_domain
+from detector.parsing import parse_email
+from detector.sender import check_sender, domain_age_days
+from detector.wording import check_wording
 
 
 def make_email(sender, subject="Hello", body="", html=None, reply_to=None, auth=None, attachments=()):
@@ -311,25 +315,25 @@ def test_has_mixed_letters(host, mixed):
 
 
 def test_every_known_organization_domain_is_accepted():
-    for org in detector.ORGS:
+    for org in names.ORGS:
         for domain in org["domains"]:
             assert find_impersonated_org("www." + domain) is None
             assert registered_domain("www." + domain) == domain
 
 
 def test_known_organizations_include_the_required_ones_with_hebrew_names():
-    names = {org["name"]: org["aliases"] for org in detector.ORGS}
+    aliases = {org["name"]: org["aliases"] for org in names.ORGS}
     required = {"PayPal", "Microsoft", "Google", "Apple", "Amazon", "Bank Leumi", "Bank Hapoalim",
                 "Discount Bank", "Mizrahi Tefahot", "Israel Post"}
-    assert required <= names.keys()
-    assert all(any(not alias.isascii() for alias in names[name]) for name in required)
-    assert "Discount" not in names["Discount Bank"]
+    assert required <= aliases.keys()
+    assert all(any(not alias.isascii() for alias in aliases[name]) for name in required)
+    assert "Discount" not in aliases["Discount Bank"]
 
 
 def test_popular_domains(monkeypatch, tmp_path):
     path = tmp_path / "popular.txt"
     path.write_text("wikipedia.org\nshopify.com\nwikipedla.com\nimgur.com\n", encoding="utf-8")
-    monkeypatch.setattr(detector, "POPULAR", detector.load_popular(path))
+    monkeypatch.setattr(names, "POPULAR", names.load_popular(path))
     assert find_impersonated_org("wikipedia.org") is None
     assert find_impersonated_org("wikipedla.com") is None  # on the list, so not a copy
     assert find_impersonated_org("wikipbdia.com") == "wikipedia.org"
@@ -338,8 +342,8 @@ def test_popular_domains(monkeypatch, tmp_path):
 
 
 def test_missing_popular_list_is_allowed(tmp_path):
-    domains, names = detector.load_popular(tmp_path / "missing.txt")
-    assert domains == set() and names.find("wikipedia") is None
+    domains, index = names.load_popular(tmp_path / "missing.txt")
+    assert domains == set() and index.find("wikipedia") is None
 
 
 def test_broken_link_does_not_hide_others():
@@ -390,7 +394,7 @@ def test_hostile_links_are_checked_quickly(url):
 ])
 def test_odd_hosts_do_not_crash(url):
     e = parse_email(make_email("a@x.com", body="hi"))
-    e.links = [link for link in [detector.make_link(url, url)] if link]
+    e.links = [link for link in [parsing.make_link(url, url)] if link]
     check_links(e)
 
 
@@ -423,7 +427,7 @@ def test_disguised_url_is_kept_as_written():
 
 @pytest.mark.parametrize("encoded", ["%2f", "%5c", "%40", "%3f", "%23", "%3a", "%20", "%2570"])
 def test_host_that_decodes_to_a_forbidden_character_is_not_a_link(encoded):
-    assert detector.make_link(f"https://paypal.com{encoded}evil.com/x") is None
+    assert parsing.make_link(f"https://paypal.com{encoded}evil.com/x") is None
     assert link_ids(f"https://paypal.com{encoded}evil.com http://192.0.2.10/") == {"link_ip"}
 
 
@@ -463,7 +467,7 @@ def test_text_that_shows_another_site(shown, href, expected):
     "fedex.co.uk", "wa.me", "youtu.be", "clalit.org.il",
 ])
 def test_added_official_domains(domain):
-    assert domain in detector.ORG_DOMAINS
+    assert domain in names.ORG_DOMAINS
     assert link_ids(f"https://www.{domain}/x") == set()
 
 
@@ -605,7 +609,7 @@ def test_long_header_does_not_hide_links_or_attachments(filler):
     'Content-Type: text/html; a="{}', "Content-Type: text/html ({}", "Subject: a{}b", "From: a{}b", "Reply-To: a{}b",
     "Authentication-Results: dmarc{}b",
 ])
-@pytest.mark.parametrize("filler", [" " * 20_000, "\t " * 10_000, " /" * 10_000, " (a)" * 5_000, "\\ " * 10_000])
+@pytest.mark.parametrize("filler", [" " * 90_000, "\t " * 45_000, " /" * 45_000, " (a)" * 20_000, "\\ " * 45_000])
 def test_repeated_characters_in_a_header_are_read_quickly(header, filler):
     start = time.perf_counter()
     check_sender(parse_email(f"From: a@x.com\r\n{header.format(filler)}\r\n\r\nhi".encode()))
@@ -772,10 +776,10 @@ def rdap(monkeypatch):
 
     fake = FakeRdap()
     fake.requests = []
-    detector.registration_date.cache_clear()
-    monkeypatch.setattr(detector, "urlopen", fake_urlopen)
+    sender.registration_date.cache_clear()
+    monkeypatch.setattr(sender, "urlopen", fake_urlopen)
     yield fake
-    detector.registration_date.cache_clear()
+    sender.registration_date.cache_clear()
 
 
 def registered_days_ago(days):
