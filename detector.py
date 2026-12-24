@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.parse import SplitResult, unquote, unquote_to_bytes, urlsplit
 from urllib.request import urlopen
 
 import tldextract
@@ -76,9 +76,12 @@ FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.
              "walla.co.il"}
 # Words that say nothing about who the sender is.
 GENERIC_WORDS = {"support", "team", "service", "info", "customer", "account", "security", "noreply"}
+MAX_NAME_WORDS = 50  # no real name is longer, and comparing thousands of words is slow
 EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
 # For example =?utf-8?b?UGF5UGFs?= : the charset, "b" or "q" for the kind of code, and the coded text.
 ENCODED_WORD = re.compile(r"=\?([^?\s*]{1,40})(?:\*[^?\s]{0,40})?\?([bq])\?([^?]*)\?=", re.IGNORECASE)
+# One detail of a header: its name, and its value with or without quotes.
+PARAMETER = re.compile(r';\s*+([^\s=;"]++)\s*+=\s*+("(?:[^"\\]|\\.)*+"|[^;]*)')
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
@@ -123,13 +126,13 @@ PRESSURE = (
 )
 # A phrase soon after one of these is harmless: "we never ask you to send...", "if you notice unusual activity".
 HARMLESS_AFTER = {
-    "action": "never ask, not ask, won't ask, never request, לא נבקש, לא תתבקש, לא תתבקשו",
-    "pressure": "if you notice, if you see, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
+    "action": "never ask you, not ask you, won't ask you, never request, לא נבקש, לא תתבקש, לא תתבקשו",
+    "pressure": "if you notice, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
 }
 MAX_WORDS_TO_HARMLESS = 3
 MAX_WORDS_BETWEEN = 5  # between the action and the object of a request
 HEBREW_PREFIXES = "והבלכמש"
-WHOLE_WORDS = {"כאשר", "מאשר", "באשר"}  # here the first letter is not a prefix
+WHOLE_WORDS = {"כאשר", "מאשר", "באשר", "מחשבון"}  # here the first letter is not a prefix
 SHORT_HOURS = re.compile(r"\b(\d+)(?:h|hrs?|hours?)\b", re.IGNORECASE)  # "24h", "24hrs"
 LONG_LIGATURES = str.maketrans("\ufdfa\ufdfb", "  ")  # one such letter becomes 18, which is slow
 HEBREW_VOWELS = re.compile("[\u0591-\u05bd\u05bf-\u05c7]")
@@ -182,10 +185,7 @@ class PlainHeaders(email.policy.EmailPolicy):
         text = header_text(value).replace("\r", "").replace("\n", "").strip()
         if len(text) > MAX_HEADER_LENGTH:  # shortening it could hide a link or an attachment
             raise InvalidEmail("The email has a header that is too long.")
-        if name.lower().startswith("content-"):  # text/html (comment); charset=... -> text/html; charset=...
-            kind, separator, details = text.partition(";")
-            text = "".join(re.sub(r"\([^()]*\)", "", kind).split()) + separator + details
-        return text
+        return clean_part_header(text) if name.lower().startswith("content-") else text
 
 
 class HtmlReader(HTMLParser):
@@ -311,9 +311,10 @@ def read_html(html: str) -> tuple[str, list[Link]]:
 def decode_bytes(data: bytes, charset: str) -> str:
     """Turn bytes into text, falling back to UTF-8 when the charset cannot be used."""
     try:
-        return data.decode(charset, errors="replace")
+        text = data.decode(charset, errors="replace")
     except (LookupError, ValueError):
-        return data.decode("utf-8", errors="replace")
+        text = data.decode("utf-8", errors="replace")
+    return text.encode("utf-8", "replace").decode()  # removes half letters, which cannot be saved or shown
 
 
 def decode_part(part) -> str:
@@ -356,26 +357,74 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     return "\n".join(texts), links, attachments
 
 
-def hide_quoted(text: str) -> str:
-    """Replace quoted text and (comments) by "_", so that addresses inside them are not found.
+def find_quoted(text: str) -> list[tuple[int, int | None]]:
+    """Find the quoted texts and the (comments), as (start, end). The end is None if it is never closed."""
+    found, start, depth = [], None, 0
+    for match in re.finditer(r'\\.|["()]', text):  # a letter after a backslash has no special meaning
+        mark = match.group()
+        if start is None and mark in ('"', "("):
+            start, depth = match.start(), 1
+        elif start is not None and text[start] == "(" and mark in ("(", ")"):
+            depth += 1 if mark == "(" else -1
+        elif start is not None and text[start] == '"' and mark == '"':
+            depth = 0
+        if start is not None and depth == 0:
+            found.append((start, match.end()))
+            start = None
+    return found if start is None else [*found, (start, None)]
 
-    A text with a quote or a comment that never ends is returned unchanged.
+
+def cover(text: str, places: list[tuple[int, int | None]], filler: str = "_") -> str:
+    """Replace some places in a text by a filler, so that nothing is found inside them."""
+    shown, position = [], 0
+    for start, end in places:
+        end = len(text) if end is None else end
+        shown += [text[position:start], filler * (end - start)]
+        position = end
+    return "".join(shown) + text[position:]
+
+
+def read_parameters(text: str) -> dict[str, str]:
+    """Read details such as: ; charset=utf-8; filename="a.pdf". A long one can be split into numbered pieces."""
+    values, pieces = {}, {}
+    for match in PARAMETER.finditer(text):
+        name, star, number = match.group(1).lower().partition("*")
+        value = match.group(2).strip()
+        if value.startswith('"'):
+            value = re.sub(r"\\(.)", r"\1", value.strip('"'))
+        elif name in ("boundary", "charset"):
+            value = value.split()[0] if value else ""
+        if not star:
+            values.setdefault(name, value)
+        else:  # filename*0*=utf-8''%D7%A9 : the piece number, and a last star if the piece is coded
+            digits = number.rstrip("*")[:4]
+            position = int(digits) if digits.isdecimal() else 0
+            pieces.setdefault(name, []).append((position, not digits or number.endswith("*"), value))
+    for name, found in pieces.items():
+        found.sort(key=lambda piece: piece[0])
+        charset, data = "utf-8", b""
+        for index, (_, is_coded, value) in enumerate(found):
+            if is_coded and index == 0 and value.count("'") >= 2:
+                charset, _, value = value.split("'", 2)
+            data += unquote_to_bytes(value) if is_coded else value.encode()
+        values[name] = decode_bytes(data, charset or "utf-8")
+    return values
+
+
+@functools.lru_cache(maxsize=100)  # Python asks for the same header many times
+def clean_part_header(text: str) -> str:
+    """Rebuild a header such as Content-Type from the details we use.
+
+    Python's own reader of these details can crash, and is slow or misled by hostile input.
     """
-    shown, in_quotes, depth, escaped = [], False, 0, False
-    for letter in text:
-        hidden = in_quotes or depth > 0
-        if escaped:  # the letter after a backslash has no special meaning
-            escaped = False
-        elif letter == "\\":
-            escaped = True
-        elif letter == '"' and not depth:
-            in_quotes, hidden = not in_quotes, True
-        elif letter == "(" and not in_quotes:
-            depth, hidden = depth + 1, True
-        elif letter == ")" and depth:
-            depth -= 1
-        shown.append("_" if hidden else letter)
-    return text if in_quotes or depth else "".join(shown)
+    comments = [(start, end) for start, end in find_quoted(text) if text[start] == "(" and end]
+    text = cover(text, comments, " ")
+    values = read_parameters(text)
+    clean = "".join(text.partition(";")[0].split())
+    for name in ("boundary", "charset", "filename", "name"):
+        if name in values:
+            clean += f'; {name}="{values[name].replace(chr(92), "/").replace(chr(34), chr(39))}"'
+    return clean
 
 
 def find_addresses(text: str) -> list[re.Match]:
@@ -403,27 +452,37 @@ def decode_words(text: str) -> str:
     return "".join(decode_bytes(data, charset) for charset, data in pieces)
 
 
+def find_real_address(header: str) -> re.Match | None:
+    """Find the address that a From header really comes from. Group 1 is the address."""
+    quoted = find_quoted(header)
+    hidden = cover(header, quoted)
+    open_shown = cover(header, [place for place in quoted if place[1]])  # shows what follows a quote that never ends
+    for text in (hidden, open_shown):
+        in_brackets = [match for match in re.finditer(r"<([^<>]*)>", text) if "@" in match.group(1)]
+        for match, following in zip(in_brackets, in_brackets[1:] + [None]):
+            if following is None or "," in text[match.end():following.start()]:  # a comma starts another sender
+                return match
+    found = find_addresses(hidden) or find_addresses(header)
+    return found[-1] if found else None
+
+
 def read_sender(header: str) -> tuple[str, str]:
     """Split a From header into the name that the reader sees and the real address.
 
     Python's own parser is not used, because for ceo@corp.com <a@evil.net> it returns the wrong address.
     """
     name, address = header, ""
-    for text in (hide_quoted(header), header):  # the second try is for a quote that never ends
-        in_brackets = [match for match in re.finditer(r"<([^<>]*)>", text) if "@" in match.group(1)]
-        found = in_brackets or find_addresses(text)
-        if found:
-            real = found[-1]
-            name = header[:real.start()] + " " + header[real.end():]
-            address = "".join(header[real.start(1):real.end(1)].split())
-            break
+    real = find_real_address(header)
+    if real:
+        name = header[:real.start()] + " " + header[real.end():]
+        address = "".join(header[real.start(1):real.end(1)].split())
     name = clean_spaces(name.replace('"', "").replace("\\", ""))
     return decode_words(name), decode_words(address)
 
 
 def read_reply_to(header: str) -> str:
     """Return all addresses of a Reply-To header, separated by commas."""
-    found = find_addresses(hide_quoted(header)) or find_addresses(header)
+    found = find_addresses(cover(header, find_quoted(header))) or find_addresses(header)
     return ", ".join(header[match.start():match.end()] for match in found)
 
 
@@ -751,7 +810,8 @@ def impersonation_signals(name: str, domain: str) -> list[Signal]:
 def name_words(name: str) -> list[str]:
     """Return the words of a display name that can identify the sender."""
     plain = unicodedata.normalize("NFKD", clean_name(name)).encode("ascii", "ignore").decode().lower()
-    return [word for word in re.findall(r"[a-z]{4,}", plain) if word not in GENERIC_WORDS]
+    words = [word for word in re.findall(r"[a-z]{4,}", plain) if word not in GENERIC_WORDS]
+    return words[:MAX_NAME_WORDS]
 
 
 def other_address_signals(name: str, domain: str) -> list[Signal]:

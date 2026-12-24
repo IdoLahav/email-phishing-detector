@@ -638,9 +638,62 @@ def test_attachment_name_is_decoded(value, expected):
     assert [attachment.filename for attachment in e.attachments] == [expected]
 
 
+@pytest.mark.parametrize("header", [
+    "Content-Disposition: attachment; filename*0=a; filename=b; filename*=c",
+    "Content-Type: text/plain; charset*0=a; charset*=utf-8''x", "Content-Type: multipart/mixed; boundary*0=a; boundary*=b",
+    "Content-Disposition: attachment; filename*" + "1" * 5000 + "=a", "Content-Disposition: attachment; filename*=punycode''%ff%fe",
+    "Content-Disposition: attachment; filename*\u00b2=a", "Content-Type:", "Content-Disposition: ;;=;*=;", 'Content-Type: a/b; name="\\',
+])
+def test_broken_structure_header_does_not_crash(header):
+    parse_email(f"From: a@x.com\r\n{header}\r\n\r\nhi".encode())
+
+
+@pytest.mark.parametrize("boundary", ['"B" (c)', "B (c)", '(c)"B"', '"B" ((c) ")', "B; x=(;)", '"B"; x="'])
+def test_boundary_is_found_next_to_comments(boundary):
+    e = parse_email(f"From: a@x.com\r\nContent-Type: multipart/mixed; boundary={boundary}\r\n\r\n"
+                    "--B\r\nContent-Disposition: attachment; filename=e.exe\r\n\r\nhi\r\n--B--\r\n".encode())
+    assert [attachment.filename for attachment in e.attachments] == ["e.exe"]
+
+
+def test_charset_next_to_a_comment_is_used():
+    raw = "From: a@x.com\r\nContent-Type: text/plain; charset=windows-1255 (Hebrew)\r\n\r\nהזן סיסמה"
+    assert parse_email(raw.encode("windows-1255")).text == "הזן סיסמה"
+
+
+@pytest.mark.parametrize("word", ["=?utf-7?q?+2AA-?=", "=?unicode_escape?q?=5Cud800?="])
+def test_decoded_text_can_always_be_saved(word):
+    raw = f"From: {word} <a@x.com>\r\nSubject: {word}\r\nContent-Disposition: attachment; filename=\"{word}\"\r\n\r\nhi"
+    e = parse_email(raw.encode())
+    (e.sender_name + e.subject + e.attachments[0].filename).encode()
+
+
+@pytest.mark.parametrize("sender", [
+    '"PayPal" <a@evil.net> "<service@paypal.com>', "<a@evil.net> (<service@paypal.com>",
+    'a@evil.net "service@paypal.com" (', '"PayPal" <a@evil.net>, <service@paypal.com>', "a@evil.net (<service@paypal.com>)",
+])
+def test_decoy_address_after_the_real_one_is_not_used(sender):
+    assert parse_email(f"From: {sender}\r\n\r\nhi".encode()).sender_address == "a@evil.net"
+
+
+def test_long_name_with_many_links_is_checked_quickly():
+    name = " ".join(f"word{chr(97 + i % 26)}{chr(97 + i // 26 % 26)}{chr(97 + i // 676)}" for i in range(12_000))
+    links = " ".join(f"http://site{i}.com" for i in range(10_000))
+    e = parse_email(f"From: {name} <a@evil.net>\r\n\r\n{links}".encode())
+    start = time.perf_counter()
+    check_sender(e)
+    assert time.perf_counter() - start < 3
+
+
+def test_many_hostile_parts_are_read_quickly():
+    part = '--B\r\nContent-Type: text/plain; a="' + ";" * 95_000 + "\r\n\r\nhi\r\n"
+    start = time.perf_counter()
+    parse_email(("From: a@x.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n" + part * 10).encode())
+    assert time.perf_counter() - start < 3
+
+
 def test_comment_in_a_structure_header_does_not_hide_the_body():
     body = base64.b64encode(b'<a href="https://paypa1.com">x</a>')
-    e = parse_email(b"From: a@x.com\r\nContent-Type: text/html (x); charset=utf-8\r\n"
+    e = parse_email(b"From: a@x.com\r\nContent-Type: text/html ((x) y); charset=utf-8\r\n"
                     b"Content-Transfer-Encoding: base64 (x)\r\n\r\n" + body)
     assert [link.host for link in e.links] == ["paypa1.com"]
 
@@ -751,6 +804,8 @@ def wording(text, subject="Hello"):
     ("Log into your account within 1 hour", ("wording_request_with_pressure", {"credentials"})),
     ("If you do not confirm your password within 24hrs it will be locked",
      ("wording_request_with_pressure", {"credentials"})),
+    ("Why not ask him? Send your password", ("wording_request", {"credentials"})),
+    ("If you see this urgent notice", ("wording_pressure", set())),
     ("We noticed unusual activity", ("wording_pressure", set())),
     ("לחץ כאן לעדכון פרטי האשראי", ("wording_request", {"credentials"})),
     ("נדרש אימות סיסמה תוך שעה", ("wording_request_with_pressure", {"credentials"})),
@@ -767,7 +822,7 @@ def test_suspicious_wording(text, expected):
 @pytest.mark.parametrize("text", [
     "Lunch on Tuesday?", "Thank you, your payment was received", "Your order has shipped", "",
     "המסמך אשר נשלח אליך", "תודה, התשלום התקבל", "נתראה מחר, באמת תודה על הכול",
-    "כאשר את פותחת את החשבון", "We will never ask you to send your password. If you notice suspicious activity call us.",
+    "כאשר את פותחת את החשבון", "שלחו לי מחשבון", "We will never ask you to send your password. If you notice suspicious activity call us.",
     "לעולם לא נבקש ממך לשלוח סיסמה. אם תזהה פעילות חשודה התקשר אלינו", "See https://shop.co.il/account/update",
     "Confirm if you can come to the big family dinner. My password manager is great",
 ])
