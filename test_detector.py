@@ -584,6 +584,8 @@ def test_second_address_in_the_name_is_checked_too():
 def test_every_reply_to_address_is_checked():
     assert "sender_reply_to_differs" in sender_ids("a@x.com", reply_to="a@x.com, b@evil.net")
     assert "sender_reply_to_differs" in sender_ids("a@x.com", reply_to="b@evil.net, a@x.com")
+    e = parse_email(b'From: a@x.com\r\nReply-To: a@x.com "<b@evil.net>\r\n\r\nhi')
+    assert "sender_reply_to_differs" in {signal.id for signal in check_sender(e)}
 
 
 @pytest.mark.parametrize("filler", [" " * 6000, ' x="' + "y" * 6000 + '";'])
@@ -632,6 +634,7 @@ def test_encoded_subject_is_decoded(subject, expected):
 @pytest.mark.parametrize("value, expected", [
     ('filename="=?utf-8?b?ZXZpbC5leGU=?="', "evil.exe"), ("filename*=utf-8''%D7%A9.exe", "ש.exe"),
     ("filename*0=evil.;\r\n filename*1=exe", "evil.exe"), ('filename="a (1).exe"', "a (1).exe"),
+    ("filename=setup(v2.exe)", "setup(v2.exe)"), (r'filename="C:\\a.exe"', r"C:\a.exe"),
 ])
 def test_attachment_name_is_decoded(value, expected):
     e = parse_email(f"From: a@x.com\r\nContent-Disposition: attachment; {value}\r\n\r\nhi".encode())
@@ -653,6 +656,25 @@ def test_boundary_is_found_next_to_comments(boundary):
     e = parse_email(f"From: a@x.com\r\nContent-Type: multipart/mixed; boundary={boundary}\r\n\r\n"
                     "--B\r\nContent-Disposition: attachment; filename=e.exe\r\n\r\nhi\r\n--B--\r\n".encode())
     assert [attachment.filename for attachment in e.attachments] == ["e.exe"]
+
+
+@pytest.mark.parametrize("written, real", [(r'"a\\b"', r"a\b"), (r"a\b", r"a\b"), (r'"a\"b"', 'a"b'), ("'a'", "'a'"),
+                                           ('"a;b c"', "a;b c"), ("a(c)", "a")])
+def test_strange_boundary_does_not_hide_the_parts(written, real):
+    e = parse_email(f"From: a@x.com\r\nContent-Type: multipart/mixed; boundary={written}\r\n\r\n--{real}\r\n"
+                    f"Content-Disposition: attachment; filename=e.exe\r\n\r\nhi\r\n--{real}--\r\n".encode())
+    assert [attachment.filename for attachment in e.attachments] == ["e.exe"]
+
+
+@pytest.mark.parametrize("headers", [
+    "Content-Type: text/html\r\nContent-Transfer-Encoding: base64 x", "Content-Type: text/html charset=utf-8",
+    "Content-Type: text / html", "Content-Type: text/html(x)", "Content-Type: TEXT/HTML ;charset=utf-8",
+])
+def test_loosely_written_headers_do_not_hide_links(headers):
+    body = b'<a href="https://paypa1.com">x</a>'
+    body = base64.b64encode(body) if "base64" in headers else body
+    e = parse_email(b"From: a@x.com\r\n" + headers.encode() + b"\r\n\r\n" + body)
+    assert [link.host for link in e.links] == ["paypa1.com"]
 
 
 def test_charset_next_to_a_comment_is_used():
@@ -684,10 +706,11 @@ def test_long_name_with_many_links_is_checked_quickly():
     assert time.perf_counter() - start < 3
 
 
-def test_many_hostile_parts_are_read_quickly():
-    part = '--B\r\nContent-Type: text/plain; a="' + ";" * 95_000 + "\r\n\r\nhi\r\n"
+@pytest.mark.parametrize("value", ['a="' + ";" * 95_000, 'charset="' + ";" * 95_000 + '"', "a=b;" * 24_000])
+def test_many_hostile_parts_are_read_quickly(value):
+    parts = "".join(f"--B\r\nContent-Type: text/plain; x={i}; {value}\r\n\r\nhi\r\n" for i in range(10))
     start = time.perf_counter()
-    parse_email(("From: a@x.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n" + part * 10).encode())
+    parse_email(("From: a@x.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n" + parts).encode())
     assert time.perf_counter() - start < 3
 
 
@@ -848,6 +871,7 @@ def test_request_allows_five_words_between_but_not_six():
     ("Your statement is ready. Sign in to your account to view it. If you notice unusual activity, contact us.",
      "credentials"),
     ("You can view the invoice in your account. Don't miss our last chance sale!", "open_file"),
+    ("If you see any unusual activity, sign in to your account.", "credentials"),
     ("Can you send me the invoice?", None),
 ])
 def test_ordinary_business_mail_gets_at_most_a_weak_sign(text, tag):

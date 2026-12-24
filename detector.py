@@ -2,6 +2,7 @@
 import binascii
 import codecs
 import email
+import email.message
 import email.policy
 import functools
 import ipaddress
@@ -81,7 +82,7 @@ EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,
 # For example =?utf-8?b?UGF5UGFs?= : the charset, "b" or "q" for the kind of code, and the coded text.
 ENCODED_WORD = re.compile(r"=\?([^?\s*]{1,40})(?:\*[^?\s]{0,40})?\?([bq])\?([^?]*)\?=", re.IGNORECASE)
 # One detail of a header: its name, and its value with or without quotes.
-PARAMETER = re.compile(r';\s*+([^\s=;"]++)\s*+=\s*+("(?:[^"\\]|\\.)*+"|[^;]*)')
+PARAMETER = re.compile(r'[;\s]\s*+([^\s=;"]++)\s*+=\s*+("(?:[^"\\]|\\.)*+"|[^;]*)')
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
@@ -127,7 +128,7 @@ PRESSURE = (
 # A phrase soon after one of these is harmless: "we never ask you to send...", "if you notice unusual activity".
 HARMLESS_AFTER = {
     "action": "never ask you, not ask you, won't ask you, never request, לא נבקש, לא תתבקש, לא תתבקשו",
-    "pressure": "if you notice, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
+    "pressure": "if you notice, if you see any, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
 }
 MAX_WORDS_TO_HARMLESS = 3
 MAX_WORDS_BETWEEN = 5  # between the action and the object of a request
@@ -173,19 +174,31 @@ class Email:
 
 
 def header_text(value: str) -> str:
-    """Turn a header exactly as it was received into printable text."""
-    return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    """Turn a header exactly as it was received into printable text on one line."""
+    text = value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    if len(text) > MAX_HEADER_LENGTH:  # shortening it could hide a link or an attachment
+        raise InvalidEmail("The email has a header that is too long.")
+    return text.replace("\r", "").replace("\n", "").strip()
 
 
 class PlainHeaders(email.policy.EmailPolicy):
     """Keep every header as plain text. Python's own header reader is slow and can crash on hostile input."""
 
     def header_fetch_parse(self, name, value):
-        """Return the text of a header, on one line."""
-        text = header_text(value).replace("\r", "").replace("\n", "").strip()
-        if len(text) > MAX_HEADER_LENGTH:  # shortening it could hide a link or an attachment
-            raise InvalidEmail("The email has a header that is too long.")
-        return clean_part_header(text) if name.lower().startswith("content-") else text
+        """Return the text of a header. For a header such as Content-Type, only the type itself."""
+        text = header_text(value)
+        return read_type(text) if name.lower().startswith("content-") else text
+
+
+class SafeMessage(email.message.EmailMessage):
+    """An email message that finds details such as the boundary and the filename with our own code."""
+
+    def get_param(self, param, failobj=None, header="content-type", unquote=True):
+        """Return one detail of a header. Python calls this to find the boundary, the charset and the filename."""
+        for name, value in self.raw_items():
+            if name.lower() == header.lower():
+                return read_parameters(header_text(value)).get(param, failobj)
+        return failobj
 
 
 class HtmlReader(HTMLParser):
@@ -384,16 +397,30 @@ def cover(text: str, places: list[tuple[int, int | None]], filler: str = "_") ->
     return "".join(shown) + text[position:]
 
 
+def remove_comments(text: str) -> str:
+    """Remove (comments) from a header, but keep a name such as setup(v2.exe)."""
+    return cover(text, [(start, end) for start, end in find_quoted(text)
+                        if text[start] == "(" and end and not text[max(start - 1, 0):start].isalnum()], " ")
+
+
+def read_type(text: str) -> str:
+    """Return the first part of a header: "text/html (comment); charset=utf-8" gives "text/html"."""
+    words = re.split(r"[\s(]", re.sub(r"\s*+/\s*", "/", remove_comments(text).partition(";")[0]).strip())
+    return words[0]
+
+
+@functools.lru_cache(maxsize=100)  # Python asks for the same header several times
 def read_parameters(text: str) -> dict[str, str]:
     """Read details such as: ; charset=utf-8; filename="a.pdf". A long one can be split into numbered pieces."""
+    text = remove_comments(text)
     values, pieces = {}, {}
     for match in PARAMETER.finditer(text):
         name, star, number = match.group(1).lower().partition("*")
         value = match.group(2).strip()
         if value.startswith('"'):
-            value = re.sub(r"\\(.)", r"\1", value.strip('"'))
+            value = re.sub(r"\\(.)", r"\1", value[1:-1] if len(value) > 1 and value.endswith('"') else value[1:])
         elif name in ("boundary", "charset"):
-            value = value.split()[0] if value else ""
+            value = re.split(r"[\s(]", value)[0]
         if not star:
             values.setdefault(name, value)
         else:  # filename*0*=utf-8''%D7%A9 : the piece number, and a last star if the piece is coded
@@ -409,22 +436,6 @@ def read_parameters(text: str) -> dict[str, str]:
             data += unquote_to_bytes(value) if is_coded else value.encode()
         values[name] = decode_bytes(data, charset or "utf-8")
     return values
-
-
-@functools.lru_cache(maxsize=100)  # Python asks for the same header many times
-def clean_part_header(text: str) -> str:
-    """Rebuild a header such as Content-Type from the details we use.
-
-    Python's own reader of these details can crash, and is slow or misled by hostile input.
-    """
-    comments = [(start, end) for start, end in find_quoted(text) if text[start] == "(" and end]
-    text = cover(text, comments, " ")
-    values = read_parameters(text)
-    clean = "".join(text.partition(";")[0].split())
-    for name in ("boundary", "charset", "filename", "name"):
-        if name in values:
-            clean += f'; {name}="{values[name].replace(chr(92), "/").replace(chr(34), chr(39))}"'
-    return clean
 
 
 def find_addresses(text: str) -> list[re.Match]:
@@ -482,7 +493,7 @@ def read_sender(header: str) -> tuple[str, str]:
 
 def read_reply_to(header: str) -> str:
     """Return all addresses of a Reply-To header, separated by commas."""
-    found = find_addresses(cover(header, find_quoted(header))) or find_addresses(header)
+    found = find_addresses(cover(header, [place for place in find_quoted(header) if place[1]])) or find_addresses(header)
     return ", ".join(header[match.start():match.end()] for match in found)
 
 
@@ -500,7 +511,7 @@ def parse_email(raw: bytes) -> Email:
     if b"\x00" in raw:
         raise InvalidEmail("The file is binary, not an email.")
     try:
-        message = email.message_from_bytes(raw, policy=PlainHeaders())
+        message = email.message_from_bytes(raw, policy=PlainHeaders(message_factory=SafeMessage))
         if "From" not in message:
             return body_only_email(raw)
         text, links, attachments = read_parts(message)
