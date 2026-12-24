@@ -7,7 +7,9 @@ from email.message import EmailMessage
 
 import pytest
 
-from detector import InvalidEmail, parse_email, registered_domain
+import detector
+from detector import (InvalidEmail, check_links, find_impersonated_org, has_mixed_letters, parse_email,
+                      registered_domain)
 
 
 def make_email(sender, subject="Hello", body="", html=None, reply_to=None, auth=None, attachments=()):
@@ -225,3 +227,165 @@ def test_text_part_marked_as_attachment_is_not_read():
     e = parse_email(raw)
     assert (e.text, e.links) == ("", [])
     assert [a.filename for a in e.attachments] == ["m.html"]
+
+
+def link_signals(html_or_text):
+    """Run the link check on an email with this HTML or plain text."""
+    is_html = html_or_text.startswith("<")
+    body, html = ("", html_or_text) if is_html else (html_or_text, None)
+    return check_links(parse_email(make_email("a@x.com", body=body, html=html)))
+
+
+def link_ids(html_or_text):
+    """Return the ids of the link signals."""
+    return {signal.id for signal in link_signals(html_or_text)}
+
+
+@pytest.mark.parametrize("content, expected", [
+    ('<a href="https://xyz.top">mybank.com</a>', {"link_text_mismatch", "link_unusual_tld"}),
+    ("https://microsoft.com.login-check.net", {"link_impersonation"}),
+    ("https://paypa1.com", {"link_impersonation"}),
+    ("https://micosoft.com", {"link_impersonation"}),
+    ("https://аpple.com", {"link_impersonation"}),  # Cyrillic "а"
+    ("https://xn--pple-43d.com", {"link_impersonation"}),
+    ("https://exаmple-shop.com", {"link_mixed_letters"}),  # Cyrillic "а"
+    ("http://192.0.2.10/login", {"link_ip"}),
+    ("http://3221225994/login", {"link_ip"}),
+    ("https://google.com@evil.net", {"link_at_sign"}),
+    ("https://bit.ly/abc", {"link_shortener"}),
+    ("http://example.com", {"link_http"}),
+])
+def test_suspicious_links(content, expected):
+    assert link_ids(content) == expected
+
+
+@pytest.mark.parametrize("content", [
+    "https://www.leumi.co.il/x",
+    '<a href="https://x.com/pay">Click here</a>',
+    '<a href="https://x.com/f">invoice.pdf</a>',
+    '<a href="https://x.com/f">archive.zip</a>',
+    '<a href="https://x.com/f">support@shop.com</a>',
+    '<a href="https://shop.com/a">www.shop.com</a>',
+    '<a href="https://shop.us1.list-manage.com/track">shop.com</a>',
+    "https://pineapple.com",
+    "https://דוגמה.co.il",
+    "https://discount-shoes.com",
+    "https://www.amazon.de/x",
+    "https://about.google/products",
+    "https://www.google-analytics.com/collect",
+])
+def test_ordinary_links(content):
+    assert link_ids(content) == set()
+
+
+@pytest.mark.parametrize("host, org", [
+    ("www.paypal.com", None),
+    ("taxes.gov.il", None),
+    ("apple.google.com", None),  # a real domain of one organization may name another
+    ("paypal-secure.com", "PayPal"),
+    ("pay-pal.net", "PayPal"),
+    ("israel-post-delivery.com", "Israel Post"),
+    ("bituach-leumi.info", "Bituach Leumi"),
+    ("rnicrosoft.com", "Microsoft"),
+    ("leumi-bank.top", "Bank Leumi"),
+    ("netfiix-billing.com", None),  # one letter away counts only for the whole name
+    ("netfiix.com", "Netflix"),
+    ("goggle.com", None),  # one letter away from a short name is too common to flag
+])
+def test_find_impersonated_org(host, org):
+    assert find_impersonated_org(host) == org
+
+
+@pytest.mark.parametrize("host, mixed", [
+    ("exаmple.com", True),  # Cyrillic "а"
+    ("xn--exmple-4nf.com", True),
+    ("דוגמה.com", False),
+    ("shop-привет.com", False),  # two alphabets, but each word uses only one
+    ("example.com", False),
+])
+def test_has_mixed_letters(host, mixed):
+    assert has_mixed_letters(host) == mixed
+
+
+def test_every_known_organization_domain_is_accepted():
+    for org in detector.ORGS:
+        for domain in org["domains"]:
+            assert find_impersonated_org("www." + domain) is None
+            assert registered_domain("www." + domain) == domain
+
+
+def test_known_organizations_include_the_required_ones_with_hebrew_names():
+    names = {org["name"]: org["aliases"] for org in detector.ORGS}
+    required = {"PayPal", "Microsoft", "Google", "Apple", "Amazon", "Bank Leumi", "Bank Hapoalim",
+                "Discount Bank", "Mizrahi Tefahot", "Israel Post"}
+    assert required <= names.keys()
+    assert all(any(not alias.isascii() for alias in names[name]) for name in required)
+    assert "Discount" not in names["Discount Bank"]
+
+
+def test_popular_domains(monkeypatch, tmp_path):
+    path = tmp_path / "popular.txt"
+    path.write_text("wikipedia.org\nshopify.com\nwikipedla.com\nimgur.com\n", encoding="utf-8")
+    monkeypatch.setattr(detector, "POPULAR", detector.load_popular(path))
+    assert find_impersonated_org("wikipedia.org") is None
+    assert find_impersonated_org("wikipedla.com") is None  # on the list, so not a copy
+    assert find_impersonated_org("wikipbdia.com") == "wikipedia.org"
+    assert find_impersonated_org("sh0pify.net") == "shopify.com"
+    assert find_impersonated_org("imgvr.com") is None  # short names are not compared
+
+
+def test_missing_popular_list_is_allowed(tmp_path):
+    domains, names = detector.load_popular(tmp_path / "missing.txt")
+    assert domains == set() and names.find("wikipedia") is None
+
+
+def test_broken_link_does_not_hide_others():
+    assert "link_ip" in link_ids("http://[::1 http://192.0.2.10/")
+
+
+def test_ten_bad_links_are_one_signal():
+    signals = link_signals(" ".join(f"http://192.0.2.{i}/" for i in range(10)))
+    assert [s.id for s in signals] == ["link_ip"]
+
+
+def test_each_impersonated_organization_has_its_own_key():
+    signals = link_signals("https://paypa1.com https://paypal-login.net https://micosoft.com")
+    assert sorted(s.key for s in signals) == ["org:Microsoft", "org:PayPal"]
+    assert [(s.points, s.category) for s in signals] == [(35, "links"), (35, "links")]
+
+
+def test_reason_names_the_domain_and_key_defaults_to_the_id():
+    [signal] = link_signals("https://bit.ly/abc")
+    assert "bit.ly" in signal.reason and signal.key == "link_shortener"
+    [signal] = link_signals("https://login.microsoft.com.check-here.net")
+    assert "check-here.net" in signal.reason and "Microsoft" in signal.reason
+
+
+def test_reason_has_no_control_characters_and_is_short():
+    signals = link_signals("https://a\x1b31m." + "a." * 500 + "xyz")
+    assert signals and all(s.reason.isprintable() and len(s.reason) < 300 for s in signals)
+
+
+@pytest.mark.parametrize("url", [
+    "https://" + "paypal." * 100_000 + "com",
+    "https://" + "a" * 500_000 + ".com",
+    "https://xn--" + "a" * 500_000 + ".com",
+    "https://a.xn--" + "a" * 500_000,
+    "https://" + "а" * 500_000 + ".com",
+    " ".join(f"https://paypa1-{i}.example{i}.com" for i in range(5000)),
+])
+def test_hostile_links_are_checked_quickly(url):
+    start = time.perf_counter()
+    link_signals(f"{url} http://192.0.2.10/")
+    link_signals(f'<a href="{url}">{url}</a>')
+    assert time.perf_counter() - start < 10
+
+
+@pytest.mark.parametrize("url", [
+    "https://xn--.com", "https://xn--999999999999.com", "https://..", "https://a..b",
+    "https://%zz", "https://\udcff.com", "https://xn--a-ecp.ru", "https://[v1.x]/",
+])
+def test_odd_hosts_do_not_crash(url):
+    e = parse_email(make_email("a@x.com", body="hi"))
+    e.links = [link for link in [detector.make_link(url, url)] if link]
+    check_links(e)
