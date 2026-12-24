@@ -600,6 +600,18 @@ def test_long_header_does_not_hide_links_or_attachments(filler):
     assert "evil.exe" in [attachment.filename for attachment in e.attachments]
 
 
+@pytest.mark.parametrize("header", [
+    "Content-Type: a{}b", "Content-Type: text/html;{}x", "Content-Type: text/html; a{}b", "Content-Type: text/html; a={}b",
+    'Content-Type: text/html; a="{}', "Content-Type: text/html ({}", "Subject: a{}b", "From: a{}b", "Reply-To: a{}b",
+    "Authentication-Results: dmarc{}b",
+])
+@pytest.mark.parametrize("filler", [" " * 20_000, "\t " * 10_000, " /" * 10_000, " (a)" * 5_000, "\\ " * 10_000])
+def test_repeated_characters_in_a_header_are_read_quickly(header, filler):
+    start = time.perf_counter()
+    check_sender(parse_email(f"From: a@x.com\r\n{header.format(filler)}\r\n\r\nhi".encode()))
+    assert time.perf_counter() - start < 0.5
+
+
 def test_huge_structure_header_is_refused():
     with pytest.raises(InvalidEmail):
         parse_email(b"From: a@x.com\r\nContent-Type: text/plain; x=" + b"(" * 1_000_000 + b"\r\n\r\nhi")
@@ -659,7 +671,7 @@ def test_boundary_is_found_next_to_comments(boundary):
 
 
 @pytest.mark.parametrize("written, real", [(r'"a\\b"', r"a\b"), (r"a\b", r"a\b"), (r'"a\"b"', 'a"b'), ("'a'", "'a'"),
-                                           ('"a;b c"', "a;b c"), ("a(c)", "a")])
+                                           ('"a;b c"', "a;b c"), ('"a  b"', "a  b"), ("a(c)", "a")])
 def test_strange_boundary_does_not_hide_the_parts(written, real):
     e = parse_email(f"From: a@x.com\r\nContent-Type: multipart/mixed; boundary={written}\r\n\r\n--{real}\r\n"
                     f"Content-Disposition: attachment; filename=e.exe\r\n\r\nhi\r\n--{real}--\r\n".encode())

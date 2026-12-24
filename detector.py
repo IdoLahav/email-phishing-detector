@@ -81,8 +81,9 @@ MAX_NAME_WORDS = 50  # no real name is longer, and comparing thousands of words 
 EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
 # For example =?utf-8?b?UGF5UGFs?= : the charset, "b" or "q" for the kind of code, and the coded text.
 ENCODED_WORD = re.compile(r"=\?([^?\s*]{1,40})(?:\*[^?\s]{0,40})?\?([bq])\?([^?]*)\?=", re.IGNORECASE)
-# One detail of a header: its name, and its value with or without quotes.
-PARAMETER = re.compile(r'[;\s]\s*+([^\s=;"]++)\s*+=\s*+("(?:[^"\\]|\\.)*+"|[^;]*)')
+# One detail of a header: its name, and its value with or without quotes. It starts at a ";" or at the first
+# space of a run (starting at every space would be slow).
+PARAMETER = re.compile(r'(?:;|(?<!\s)(?=\s))\s*+([^\s=;"]++)\s*+=\s*+("(?:[^"\\]|\\.)*+"|[^;]*)')
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
@@ -405,8 +406,8 @@ def remove_comments(text: str) -> str:
 
 def read_type(text: str) -> str:
     """Return the first part of a header: "text/html (comment); charset=utf-8" gives "text/html"."""
-    words = re.split(r"[\s(]", re.sub(r"\s*+/\s*", "/", remove_comments(text).partition(";")[0]).strip())
-    return words[0]
+    first = clean_spaces(remove_comments(text).partition(";")[0])
+    return re.split(r"[ (]", first.replace(" /", "/").replace("/ ", "/"))[0]
 
 
 @functools.lru_cache(maxsize=100)  # Python asks for the same header several times
