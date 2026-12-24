@@ -121,11 +121,15 @@ def make_link(url: str, text: str = "") -> Link | None:
 
 def trim_url(url: str) -> str:
     """Remove punctuation after a URL, but keep the "]" that closes an IPv6 address."""
-    while url.endswith(tuple(".,;:!?)]}")):
-        if url.endswith("]") and url.count("[") == url.count("]"):
-            break
-        url = url[:-1]
-    return url
+    extra_brackets = url.count("]") - url.count("[")  # counted once, so long input stays fast
+    end = len(url)
+    while end and url[end - 1] in ".,;:!?)]}":
+        if url[end - 1] == "]":
+            if extra_brackets <= 0:
+                break
+            extra_brackets -= 1
+        end -= 1
+    return url[:end]
 
 
 def links_in_text(text: str) -> list[Link]:
@@ -155,13 +159,16 @@ def decode_part(part) -> str:
         return data.decode("utf-8", errors="replace")
 
 
+def is_file(part) -> bool:
+    """Tell whether the sender marked a part as an attached file."""
+    return part.get_content_disposition() == "attachment" or bool(part.get_filename())
+
+
 def is_body(part) -> bool:
-    """Tell whether a part is text of the message and not an attached file."""
+    """Tell whether a part has text that should be read as part of the message."""
     if part.get_content_maintype() == "multipart":  # broken: its parts could not be split
         return True
-    return (part.get_content_type() in ("text/plain", "text/html")
-            and part.get_content_disposition() != "attachment"
-            and not part.get_filename())
+    return part.get_content_type() in ("text/plain", "text/html") and not is_file(part)
 
 
 def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
@@ -170,9 +177,11 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
     for part in message.walk():
         if part.is_multipart():  # a container: walk() visits what is inside it
             continue
-        if not is_body(part):
+        # A broken multipart can be both a file and body text, so that neither hides the other.
+        if is_file(part) or not is_body(part):
             data = part.get_payload(decode=True) or b""
             attachments.append(Attachment(part.get_filename() or "", part.get_content_type(), data))
+        if not is_body(part):
             continue
         content = decode_part(part)
         if part.get_content_type() == "text/html":

@@ -1,6 +1,8 @@
 """Tests for detector.py."""
+import base64
 import email
 import email.policy
+import time
 from email.message import EmailMessage
 
 import pytest
@@ -186,3 +188,20 @@ def test_backslash_in_url_is_read_as_slash():
     url = "http://evil.com\\@bank.com"
     e = parse_email(make_email("a@x.com", body=url))
     assert [(l.url, l.host) for l in e.links] == [(url, "evil.com")]
+
+
+def test_broken_multipart_marked_as_attachment_is_listed_and_read():
+    raw = (b'From: a@x.com\r\nContent-Type: multipart/mixed; name="invoice.exe"\r\n'
+           b'Content-Disposition: attachment; filename="invoice.exe"\r\n'
+           b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.b64encode(b"MZ https://evil.com"))
+    e = parse_email(raw)
+    assert [(a.filename, a.data) for a in e.attachments] == [("invoice.exe", b"MZ https://evil.com")]
+    assert [l.host for l in e.links] == ["evil.com"]
+
+
+def test_long_run_of_brackets_after_a_url_is_parsed_quickly():
+    raw = b"From: a@x.com\r\n\r\nhttp://a.com" + b"]" * 1_000_000
+    start = time.perf_counter()
+    e = parse_email(raw)
+    assert time.perf_counter() - start < 5
+    assert [l.url for l in e.links] == ["http://a.com"]
