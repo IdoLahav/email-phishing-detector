@@ -79,6 +79,7 @@ class HtmlReader(HTMLParser):
         elif tag == "a":
             self.anchors.append([dict(attrs).get("href") or "", []])
             self.inside_link = True
+            self.text_outside_links.append(" ")  # keep the text around the link apart
         elif tag in BLOCK_TAGS:
             self.handle_data(" ")
 
@@ -110,7 +111,7 @@ def clean_spaces(text: str) -> str:
 def make_link(url: str, text: str = "") -> Link | None:
     """Build a Link, or return None if the URL does not point to a web host."""
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(url.replace("\\", "/"))  # browsers read "\\" as "/"
     except ValueError:
         return None
     if parts.scheme not in ("http", "https", "") or not parts.hostname:
@@ -118,9 +119,18 @@ def make_link(url: str, text: str = "") -> Link | None:
     return Link(url, parts.hostname.rstrip("."), text)
 
 
+def trim_url(url: str) -> str:
+    """Remove punctuation after a URL, but keep the "]" that closes an IPv6 address."""
+    while url.endswith(tuple(".,;:!?)]}")):
+        if url.endswith("]") and url.count("[") == url.count("]"):
+            break
+        url = url[:-1]
+    return url
+
+
 def links_in_text(text: str) -> list[Link]:
     """Find the URLs written in plain text."""
-    urls = [url.rstrip(".,;:!?)]}") for url in URL_PATTERN.findall(text)]
+    urls = [trim_url(url) for url in URL_PATTERN.findall(text)]
     return [link for link in map(make_link, urls) if link]
 
 
@@ -141,12 +151,14 @@ def decode_part(part) -> str:
     data = part.get_payload(decode=True) or b""
     try:
         return data.decode(part.get_content_charset() or "utf-8", errors="replace")
-    except LookupError:  # the email names a charset that does not exist
+    except (LookupError, ValueError):  # the email names a charset that cannot be used
         return data.decode("utf-8", errors="replace")
 
 
 def is_body(part) -> bool:
     """Tell whether a part is text of the message and not an attached file."""
+    if part.get_content_maintype() == "multipart":  # broken: its parts could not be split
+        return True
     return (part.get_content_type() in ("text/plain", "text/html")
             and part.get_content_disposition() != "attachment"
             and not part.get_filename())

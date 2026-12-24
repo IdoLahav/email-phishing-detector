@@ -153,3 +153,36 @@ def test_rejects_email_nested_too_deeply():
 
 def test_empty_angle_brackets_give_no_sender_address():
     assert parse_email(b"From: <>\r\n\r\nhi").sender_address == ""
+
+
+@pytest.mark.parametrize("charset", ["idna", "undefined", "punycode"])
+def test_unusable_charset_is_read_as_utf8(charset):
+    raw = f"From: a@x.com\r\nContent-Type: text/plain; charset={charset}\r\n\r\n".encode()
+    e = parse_email(raw + b"\xff https://evil.com")
+    assert [l.host for l in e.links] == ["evil.com"]
+
+
+@pytest.mark.parametrize("content_type", ["multipart/mixed", "multipart/mixed; boundary=wrong"])
+def test_broken_multipart_is_read_as_body_text(content_type):
+    raw = f"From: a@x.com\r\nContent-Type: {content_type}\r\n\r\n--real\r\n\r\nPay at https://evil.com\r\n--real--\r\n"
+    e = parse_email(raw.encode())
+    assert "Pay at" in e.text
+    assert [l.host for l in e.links] == ["evil.com"]
+    assert e.attachments == []
+
+
+@pytest.mark.parametrize("body", ["http://[2001:db8::1]", "(see http://[2001:db8::1])."])
+def test_bare_ipv6_link_keeps_its_bracket(body):
+    e = parse_email(make_email("a@x.com", body=body))
+    assert [(l.url, l.host) for l in e.links] == [("http://[2001:db8::1]", "2001:db8::1")]
+
+
+def test_text_around_a_link_does_not_merge_into_a_url():
+    e = parse_email(make_email("a@x.com", html='https://x.com<a href="https://y.com">y</a>and'))
+    assert sorted(l.host for l in e.links) == ["x.com", "y.com"]
+
+
+def test_backslash_in_url_is_read_as_slash():
+    url = "http://evil.com\\@bank.com"
+    e = parse_email(make_email("a@x.com", body=url))
+    assert [(l.url, l.host) for l in e.links] == [(url, "evil.com")]
