@@ -229,7 +229,7 @@ def test_text_part_marked_as_attachment_is_not_read():
     assert [a.filename for a in e.attachments] == ["m.html"]
 
 
-def link_signals(html_or_text):
+def check_content(html_or_text):
     """Run the link check on an email with this HTML or plain text."""
     is_html = html_or_text.startswith("<")
     body, html = ("", html_or_text) if is_html else (html_or_text, None)
@@ -238,7 +238,7 @@ def link_signals(html_or_text):
 
 def link_ids(html_or_text):
     """Return the ids of the link signals."""
-    return {signal.id for signal in link_signals(html_or_text)}
+    return {signal.id for signal in check_content(html_or_text)}
 
 
 @pytest.mark.parametrize("content, expected", [
@@ -344,25 +344,25 @@ def test_broken_link_does_not_hide_others():
 
 
 def test_ten_bad_links_are_one_signal():
-    signals = link_signals(" ".join(f"http://192.0.2.{i}/" for i in range(10)))
+    signals = check_content(" ".join(f"http://192.0.2.{i}/" for i in range(10)))
     assert [s.id for s in signals] == ["link_ip"]
 
 
 def test_each_impersonated_organization_has_its_own_key():
-    signals = link_signals("https://paypa1.com https://paypal-login.net https://micosoft.com")
+    signals = check_content("https://paypa1.com https://paypal-login.net https://micosoft.com")
     assert sorted(s.key for s in signals) == ["org:Microsoft", "org:PayPal"]
     assert [(s.points, s.category) for s in signals] == [(35, "links"), (35, "links")]
 
 
 def test_reason_names_the_domain_and_key_defaults_to_the_id():
-    [signal] = link_signals("https://bit.ly/abc")
+    [signal] = check_content("https://bit.ly/abc")
     assert "bit.ly" in signal.reason and signal.key == "link_shortener"
-    [signal] = link_signals("https://login.microsoft.com.check-here.net")
+    [signal] = check_content("https://login.microsoft.com.check-here.net")
     assert "check-here.net" in signal.reason and "Microsoft" in signal.reason
 
 
 def test_reason_has_no_control_characters_and_is_short():
-    signals = link_signals("https://a\x1b31m." + "a." * 500 + "xyz")
+    signals = check_content("https://a\x1b31m." + "a." * 300 + "xyz")
     assert signals and all(s.reason.isprintable() and len(s.reason) < 300 for s in signals)
 
 
@@ -376,8 +376,8 @@ def test_reason_has_no_control_characters_and_is_short():
 ])
 def test_hostile_links_are_checked_quickly(url):
     start = time.perf_counter()
-    link_signals(f"{url} http://192.0.2.10/")
-    link_signals(f'<a href="{url}">{url}</a>')
+    check_content(f"{url} http://192.0.2.10/")
+    check_content(f'<a href="{url}">{url}</a>')
     assert time.perf_counter() - start < 10
 
 
@@ -389,3 +389,81 @@ def test_odd_hosts_do_not_crash(url):
     e = parse_email(make_email("a@x.com", body="hi"))
     e.links = [link for link in [detector.make_link(url, url)] if link]
     check_links(e)
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://%70aypa1.com", {"link_impersonation"}),
+    ("https://pay\u00adpal-login.com", {"link_impersonation"}),  # soft hyphen
+    ("https://pay\u200bpa1.com", {"link_impersonation"}),  # zero-width space
+    ("https://pay\ufe0fpa1.com", {"link_impersonation"}),  # variation selector
+    ("https://ｐａｙｐａｌ－ｌｏｇｉｎ．ｃｏｍ", {"link_impersonation"}),  # fullwidth
+    ("https://192%2e0%2e2%2e10/", {"link_ip"}),
+    ("https://192。0。2。10/", {"link_ip"}),
+    ("https://192｡0｡2｡10/", {"link_ip"}),
+    ("https://b\u00adit.ly/x", {"link_shortener"}),
+    ("https://evil。top/", {"link_unusual_tld"}),
+    ("https://paypal。com.evil。net", {"link_impersonation"}),
+    ("https://paypal.com@evil。top/", {"link_at_sign", "link_unusual_tld"}),
+    ("https://paypal.com" + "a" * 5000 + "@evil.top/", {"link_at_sign", "link_unusual_tld"}),
+    ("https://pay" + "\u00ad" * 5000 + "pa1.com", {"link_impersonation"}),
+])
+def test_disguised_hosts_are_read_like_a_browser_reads_them(url, expected):
+    assert link_ids(url) == expected
+    assert link_ids(f'<a href="{url}">here</a>') == expected
+
+
+def test_disguised_url_is_kept_as_written():
+    url = "https://%70ay\u00adpal。com/x"
+    [link] = parse_email(make_email("a@x.com", body=url)).links
+    assert (link.url, link.host) == (url, "paypal.com")
+
+
+@pytest.mark.parametrize("encoded", ["%2f", "%5c", "%40", "%3f", "%23", "%3a", "%20", "%2570"])
+def test_host_that_decodes_to_a_forbidden_character_is_not_a_link(encoded):
+    assert detector.make_link(f"https://paypal.com{encoded}evil.com/x") is None
+    assert link_ids(f"https://paypal.com{encoded}evil.com http://192.0.2.10/") == {"link_ip"}
+
+
+@pytest.mark.parametrize("url", [
+    "https://a" + "\u0301\u0316" * 200_000 + ".com",
+    "https://a" + "%CC%81%CC%96" * 100_000 + ".com",
+    "https://a" + "\u0301\u0316" * 200_000 + "@evil.com",
+    "https://a" + "\u0301\u00ad\u0316" * 100_000 + ".com",
+])
+def test_long_run_of_combining_marks_is_checked_quickly(url):
+    start = time.perf_counter()
+    link_ids(f'<a href="{url}">{url}</a>')
+    assert "link_ip" in link_ids(f"{url} http://192.0.2.10/")
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("shown, href, expected", [
+    ("paypal.com", "https://x.list-manage.com/t", {"link_text_mismatch"}),
+    ("www.leumi.co.il", "https://u1.ct.sendgrid.net/t", {"link_text_mismatch"}),
+    ("shop.com", "https://x.list-manage.com/t", set()),
+    ("paypal.com\u200f", "https://evil.com", {"link_text_mismatch"}),
+    ("pay\u200bpal.com", "https://evil.com", {"link_text_mismatch"}),
+    ('"paypal.com"', "https://evil.com", {"link_text_mismatch"}),
+    ("\u201cpaypal.com\u201d.", "https://evil.com", {"link_text_mismatch"}),
+    ('["paypal.com"]', "https://evil.com", {"link_text_mismatch"}),
+    ("'https://paypal.com'", "https://evil.com", {"link_text_mismatch"}),
+    ("outlook.com", "https://live.com/x", set()),
+    ("youtube.com", "https://youtu.be/x", set()),
+    ("outlook.com", "https://google.com/x", {"link_text_mismatch"}),
+])
+def test_text_that_shows_another_site(shown, href, expected):
+    assert link_ids(f'<a href="{href}">{shown}</a>') == expected
+
+
+@pytest.mark.parametrize("domain", [
+    "google.org", "amazon.fr", "amazon.it", "amazon.es", "amazon.com.au", "dhl.de",
+    "fedex.co.uk", "wa.me", "youtu.be", "clalit.org.il",
+])
+def test_added_official_domains(domain):
+    assert domain in detector.ORG_DOMAINS
+    assert link_ids(f"https://www.{domain}/x") == set()
+
+
+@pytest.mark.parametrize("word", ["here", "Here.", "click", "link", "shop", "co.il"])
+def test_one_word_link_text_that_is_only_a_domain_ending_names_no_site(word):
+    assert link_ids(f'<a href="https://x.com">{word}</a>') == set()

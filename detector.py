@@ -9,11 +9,17 @@ import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 import tldextract
 
 URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
+# The start of a URL: "https://", then the user and host part, then everything else.
+URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
+# No working host name is this long, and Python gets very slow on a long one.
+MAX_HOST_LENGTH = 1000
+# Characters that browsers skip in a host name although they are not format characters.
+SKIPPED_MARKS = {"\u034f", *map(chr, range(0xfe00, 0xfe10))}
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
 # An empty list of suffix URLs makes tldextract use its built-in list, without the network.
 extract_domain = tldextract.TLDExtract(suffix_list_urls=())
@@ -42,6 +48,8 @@ FILE_ENDINGS = {"md", "mov", "py", "sh", "zip"}  # file name endings that are al
 LOOK_ALIKES = str.maketrans("01аеорсухіјѕԁһӏкԛԝ", "olaeopcyxijsdhlkqw")
 # Names shorter than this are one letter away from too many ordinary words.
 MIN_NEAR_LENGTH = 7
+# Characters that may surround an address written in the text of a link.
+WRAPPING = " .,;:!?\"'`(){}<>\u00ab\u00bb\u2018\u2019\u201a\u201c\u201d\u201e\u2039\u203a\u05f3\u05f4\uff02\uff07"
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
 
 
@@ -138,15 +146,45 @@ def clean_spaces(text: str) -> str:
     return " ".join(text.split())
 
 
-def make_link(url: str, text: str = "") -> Link | None:
-    """Build a Link, or return None if the URL does not point to a web host."""
+def remove_invisible(text: str) -> str:
+    """Remove characters that are not shown, such as a soft hyphen or a zero-width space."""
+    return "".join(letter for letter in text
+                   if unicodedata.category(letter) != "Cf" and letter not in SKIPPED_MARKS)
+
+
+def split_url(url: str) -> SplitResult | None:
+    """Split a URL into its parts, or return None if it cannot be opened."""
+    url = re.sub(r"[\t\r\n]", "", url).strip().replace("\\", "/")  # browsers read "\\" as "/"
+    match = URL_PARTS.match(url)
+    if not match:
+        return None
+    start, authority, rest = match.groups()
+    user, at_sign, host = authority.rpartition("@")
+    if len(remove_invisible(unquote(host))) > MAX_HOST_LENGTH:
+        return None
+    # The user name is replaced: it is not needed, and a very long one would slow urlsplit.
     try:
-        parts = urlsplit(url.replace("\\", "/"))  # browsers read "\\" as "/"
+        return urlsplit(start + ("user@" if at_sign else "") + host + rest)
     except ValueError:
         return None
-    if parts.scheme not in ("http", "https", "") or not parts.hostname:
+
+
+def normalize_host(host: str) -> str | None:
+    """Rewrite a host the way a browser reads it, or return None if a browser would refuse it."""
+    host = unicodedata.normalize("NFKC", remove_invisible(unquote(host)))  # NFKC: fullwidth letters
+    host = host.replace("\u3002", ".").lower().rstrip(".")  # the Chinese full stop is also a dot
+    if set(host) & set("/\\?#@% ") or (":" in host and not is_ip_address(host)):
         return None
-    return Link(url, parts.hostname.rstrip("."), text)
+    return host or None
+
+
+def make_link(url: str, text: str = "") -> Link | None:
+    """Build a Link, or return None if the URL does not point to a web host."""
+    parts = split_url(url)
+    if not parts or parts.scheme not in ("http", "https", "") or not parts.hostname:
+        return None
+    host = normalize_host(parts.hostname)
+    return Link(url, host, text) if host else None
 
 
 def trim_url(url: str) -> str:
@@ -360,7 +398,7 @@ def load_popular(path: Path) -> tuple[set[str], NameIndex]:
 
 
 ORGS = json.loads((DATA_DIR / "known_orgs.json").read_text(encoding="utf-8"))
-ORG_DOMAINS = {domain for org in ORGS for domain in org["domains"]}
+ORG_DOMAINS = {domain: org["name"] for org in ORGS for domain in org["domains"]}  # domain -> owner
 # Hebrew names are left out here: some of them are ordinary words inside a domain.
 ORG_NAMES = NameIndex({compact(name): org["name"]
                        for org in ORGS for name in [org["name"], *org["aliases"]] if name.isascii()})
@@ -439,7 +477,8 @@ def readable(host: str) -> str:
 
 def host_in_link_text(text: str) -> str | None:
     """Return the host that the text of a link shows, or None if it does not name a site."""
-    text = trim_url(text.lstrip("([<"))
+    # Quotes, brackets and punctuation around the address are not part of it.
+    text = trim_url(remove_invisible(text).strip(WRAPPING + "[")).strip(WRAPPING)
     if not text or " " in text:
         return None
     has_scheme = text.lower().startswith(("http://", "https://"))
@@ -448,11 +487,27 @@ def host_in_link_text(text: str) -> str | None:
     link = make_link(text if has_scheme else "//" + text)
     if not link:
         return None
-    suffix = extract_domain(link.host).suffix
+    parts = extract_domain(link.host)
     looks_like_file = not has_scheme and "/" not in text and not text.lower().startswith("www.")
-    if not suffix or (looks_like_file and suffix in FILE_ENDINGS):
+    # A name is needed before the ending: "here" alone is a domain ending, but also just a word.
+    if not parts.domain or not parts.suffix or (looks_like_file and parts.suffix in FILE_ENDINGS):
         return None
     return link.host
+
+
+def shown_other_domain(link: Link) -> str | None:
+    """Return the domain that the link's text shows, if the link really opens a different one."""
+    text_host = host_in_link_text(link.text)
+    if not text_host:
+        return None
+    shown = registered_domain(decode_host(text_host))
+    opened = registered_domain(decode_host(link.host))
+    owner = ORG_DOMAINS.get(shown)
+    if shown == opened or (owner and owner == ORG_DOMAINS.get(opened)):
+        return None
+    if opened in TRACKING_SERVICES and not owner:  # a known organization is never excused
+        return None
+    return shown
 
 
 def link_signals(link: Link) -> list[Signal]:
@@ -465,12 +520,10 @@ def link_signals(link: Link) -> list[Signal]:
 
     domain = registered_domain(link.host)
     shown = readable(domain)
-    parts = urlsplit(link.url.replace("\\", "/"))
-    text_host = host_in_link_text(link.text)
-    if text_host and domain not in TRACKING_SERVICES:
-        text_domain = registered_domain(decode_host(text_host))
-        if text_domain != registered_domain(decode_host(link.host)):
-            add("link_text_mismatch", f"A link shows {readable(text_domain)} but opens {shown}.")
+    parts = split_url(link.url)
+    other = shown_other_domain(link)
+    if other:
+        add("link_text_mismatch", f"A link shows {readable(other)} but opens {shown}.")
     org = find_impersonated_org(link.host)
     if org:
         add("link_impersonation", f"A link goes to {shown}, which does not belong to {org} "
