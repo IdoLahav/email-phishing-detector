@@ -19,7 +19,9 @@ URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECAS
 # No working host name is this long, and Python gets very slow on a long one.
 MAX_HOST_LENGTH = 1000
 # Characters that browsers skip in a host name although they are not format characters.
-SKIPPED_MARKS = {"\u034f", *map(chr, range(0xfe00, 0xfe10))}
+SKIPPED_MARKS = {"\u034f", "\u180b", "\u180c", "\u180d", "\u180f",
+                 *map(chr, range(0xfe00, 0xfe10)), *map(chr, range(0xe0100, 0xe01f0))}
+CONTROL_CHARACTERS = "".join(map(chr, range(33)))  # browsers ignore these around a URL
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
 # An empty list of suffix URLs makes tldextract use its built-in list, without the network.
 extract_domain = tldextract.TLDExtract(suffix_list_urls=())
@@ -154,7 +156,7 @@ def remove_invisible(text: str) -> str:
 
 def split_url(url: str) -> SplitResult | None:
     """Split a URL into its parts, or return None if it cannot be opened."""
-    url = re.sub(r"[\t\r\n]", "", url).strip().replace("\\", "/")  # browsers read "\\" as "/"
+    url = re.sub(r"[\t\r\n]", "", url).strip(CONTROL_CHARACTERS).replace("\\", "/")  # browsers read "\\" as "/"
     match = URL_PARTS.match(url)
     if not match:
         return None
@@ -188,10 +190,10 @@ def make_link(url: str, text: str = "") -> Link | None:
 
 
 def trim_url(url: str) -> str:
-    """Remove punctuation after a URL, but keep the "]" that closes an IPv6 address."""
+    """Remove what follows a URL in a sentence, but keep the "]" that closes an IPv6 address."""
     extra_brackets = url.count("]") - url.count("[")  # counted once, so long input stays fast
     end = len(url)
-    while end and url[end - 1] in ".,;:!?)]}":
+    while end and (url[end - 1] in ".,;:!?)]}" or unicodedata.category(url[end - 1]) == "Cf"):
         if url[end - 1] == "]":
             if extra_brackets <= 0:
                 break

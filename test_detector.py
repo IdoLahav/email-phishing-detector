@@ -467,3 +467,18 @@ def test_added_official_domains(domain):
 @pytest.mark.parametrize("word", ["here", "Here.", "click", "link", "shop", "co.il"])
 def test_one_word_link_text_that_is_only_a_domain_ending_names_no_site(word):
     assert link_ids(f'<a href="https://x.com">{word}</a>') == set()
+
+
+@pytest.mark.parametrize("first", ["\x01", "\x08", " \x1f "])
+def test_control_character_before_a_link_does_not_hide_it(first):
+    html = f'<a href="{first}https://paypa1.com">x</a>'
+    assert link_ids(html) == {"link_impersonation"}
+
+
+@pytest.mark.parametrize("mark", ["\u180b", "\u180f", "\U000e0100"])
+def test_rare_invisible_marks_in_a_host_are_skipped(mark):
+    assert link_ids(f"https://pay{mark}pa1.com") == {"link_impersonation"}
+
+
+def test_invisible_character_after_a_bracket_is_not_part_of_the_link():
+    assert link_ids("(ראה http://bit.ly)\u200f.") == {"link_shortener"}
