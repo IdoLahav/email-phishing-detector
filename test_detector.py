@@ -1,15 +1,18 @@
 """Tests for detector.py."""
 import base64
+import datetime
 import email
 import email.policy
+import io
+import json
 import time
 from email.message import EmailMessage
 
 import pytest
 
 import detector
-from detector import (InvalidEmail, check_links, find_impersonated_org, has_mixed_letters, parse_email,
-                      registered_domain)
+from detector import (InvalidEmail, check_links, check_sender, domain_age_days, find_impersonated_org,
+                      has_mixed_letters, parse_email, registered_domain)
 
 
 def make_email(sender, subject="Hello", body="", html=None, reply_to=None, auth=None, attachments=()):
@@ -482,3 +485,148 @@ def test_rare_invisible_marks_in_a_host_are_skipped(mark):
 
 def test_invisible_character_after_a_bracket_is_not_part_of_the_link():
     assert link_ids("(ראה http://bit.ly)\u200f.") == {"link_shortener"}
+
+
+def sender_ids(sender, **kwargs):
+    """Return the ids of the signs found in the sender of an email."""
+    return {signal.id for signal in check_sender(parse_email(make_email(sender, **kwargs)))}
+
+
+@pytest.mark.parametrize("sender, expected", [
+    ('"PayPal" <a@paypa1.com>', {"sender_impersonation"}),
+    ('"PayPa1 Billing" <a@x.com>', {"sender_impersonation"}),
+    ('"PayPal" <paypal.help@gmail.com>', {"sender_impersonation"}),
+    ('"Microsoft" <team@outlook.com>', {"sender_impersonation"}),
+    ('"בנק לאומי" <a@x.com>', {"sender_impersonation"}),
+    ("<info@leumi-bank.top>", {"sender_impersonation"}),
+    ("a@exаmple-shop.com", {"sender_mixed_letters"}),  # Cyrillic "а"
+    ('"ceo@corp.com" <a@evil.net>', {"sender_name_has_other_address"}),
+    ('"Gal Insurance" <service@client-update.top>', {"sender_name_not_in_address"}),
+])
+def test_suspicious_senders(sender, expected):
+    assert sender_ids(sender) == expected
+
+
+@pytest.mark.parametrize("sender", [
+    '"PayPal" <service@paypal.com>', '"PayPal" <service@mail.paypal.com>', '"Google" <no-reply@youtube.com>',
+    '"Dana Cohen" <dcohen@corp.com>', '"Support Team" <help@x.com>', '"דנה כהן" <d@x.com>',
+    '"dana@corp.com" <dana@mail.corp.com>', '"Dana Cohen" <dana@gmail.com>', "a@x.com",
+])
+def test_ordinary_senders(sender):
+    assert sender_ids(sender) == set()
+
+
+def test_name_and_domain_that_copy_one_organization_share_a_key():
+    signals = check_sender(parse_email(make_email('"PayPal" <a@paypa1.com>')))
+    assert [signal.key for signal in signals] == ["org:PayPal"]
+
+
+@pytest.mark.parametrize("auth, found", [
+    ("mx.google.com; dmarc=fail", True), ("mx.google.com; spf=pass; DMARC = FAIL (p=NONE)", True),
+    ("mx.google.com; dmarc=pass", False), ("mx.google.com; spf=fail", False),
+])
+def test_failed_dmarc(auth, found):
+    assert ("sender_dmarc_fail" in sender_ids("a@x.com", auth=auth)) == found
+
+
+@pytest.mark.parametrize("reply_to, found", [
+    ("b@y.net", True), ("b@mail.x.com", False), ("a@x.com", False),
+])
+def test_reply_to(reply_to, found):
+    assert ("sender_reply_to_differs" in sender_ids("a@x.com", reply_to=reply_to)) == found
+
+
+def test_name_that_matches_only_the_links():
+    ids = sender_ids('"Gal Insurance" <service@client-update.top>', body="https://galinsurance.co.il")
+    assert ids == {"sender_name_not_in_address", "sender_name_matches_links_only"}
+
+
+@pytest.mark.parametrize("sender, name", [
+    (b"ceo@corp.com <a@evil.net>", "ceo@corp.com"),
+    (b"The CEO ceo@corp.com <a@evil.net>", "The CEO ceo@corp.com"),
+    (b"ceo@corp.com <a@evil.net> (office)", "ceo@corp.com"),
+])
+def test_unquoted_address_in_the_name_does_not_hide_the_real_sender(sender, name):
+    e = parse_email(b"From: " + sender + b"\r\n\r\nhi")
+    assert (e.sender_name, e.sender_address) == (name, "a@evil.net")
+    assert "sender_name_has_other_address" in {signal.id for signal in check_sender(e)}
+
+
+def test_hebrew_headers_written_without_encoding_are_read():
+    e = parse_email("From: בנק לאומי <a@x.com>\r\nSubject: הודעה דחופה\r\n\r\nhi".encode())
+    assert (e.sender_name, e.sender_address, e.subject) == ("בנק לאומי", "a@x.com", "הודעה דחופה")
+    assert {signal.id for signal in check_sender(e)} == {"sender_impersonation"}
+
+
+@pytest.mark.parametrize("name", ["a " * 1_000_000, "a@" * 1_000_000, "(" * 1_000_000, "=?utf-8?q?a?= " * 100_000])
+def test_very_long_sender_is_checked_quickly(name):
+    start = time.perf_counter()
+    e = parse_email(b"From: " + name.encode() + b" <a@evil.net>\r\nSubject: " + name.encode() + b"\r\n\r\nhi")
+    check_sender(e)
+    assert time.perf_counter() - start < 5
+
+
+def test_organization_name_without_an_address_is_suspicious():
+    e = parse_email(b'From: "PayPal" <>\r\n\r\nhi')
+    assert {signal.id for signal in check_sender(e)} == {"sender_impersonation"}
+
+
+def test_text_without_a_sender_gives_no_sender_signs():
+    assert check_sender(parse_email(b"just some text")) == []
+
+
+@pytest.fixture
+def rdap(monkeypatch):
+    """Replace the network. The test sets "answer", and "requests" records what was asked for."""
+    class FakeRdap:
+        answer = None
+        requests = []
+
+    def fake_urlopen(url, timeout):
+        """Return or raise the prepared answer."""
+        fake.requests.append((url, timeout))
+        if isinstance(fake.answer, Exception):
+            raise fake.answer
+        return io.BytesIO(fake.answer)
+
+    fake = FakeRdap()
+    fake.requests = []
+    detector.registration_date.cache_clear()
+    monkeypatch.setattr(detector, "urlopen", fake_urlopen)
+    yield fake
+    detector.registration_date.cache_clear()
+
+
+def registered_days_ago(days):
+    """Build a registry answer for a domain of this age."""
+    date = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days, hours=1)
+    return json.dumps({"events": [{"eventAction": "expiration", "eventDate": "2030-01-01T00:00:00Z"},
+                                  {"eventAction": "registration", "eventDate": date.isoformat()}]}).encode()
+
+
+def test_domain_age_is_read_and_remembered(rdap):
+    rdap.answer = registered_days_ago(5)
+    assert (domain_age_days("new.com"), domain_age_days("new.com")) == (5, 5)
+    assert rdap.requests == [("https://rdap.org/domain/new.com", 3)]
+
+
+@pytest.mark.parametrize("answer", [
+    TimeoutError(), OSError("no network"), b"not json", b"[]", b"{}", b'{"events": [{"eventAction": "registration"}]}',
+    b'{"events": [{"eventAction": "registration", "eventDate": "soon"}]}',
+])
+def test_domain_age_is_unknown_without_a_good_answer(rdap, answer):
+    rdap.answer = answer
+    assert domain_age_days("some.com") is None
+
+
+def test_failed_lookup_is_tried_again_next_time(rdap):
+    rdap.answer = TimeoutError()
+    assert domain_age_days("some.com") is None
+    rdap.answer = registered_days_ago(40)
+    assert domain_age_days("some.com") == 40
+
+
+@pytest.mark.parametrize("domain", ["evil.com/../x", "evil.com?x=1", "a b.com", "", "localhost", "a" * 300 + ".com"])
+def test_invalid_domain_is_never_sent(rdap, domain):
+    assert domain_age_days(domain) is None
+    assert rdap.requests == []

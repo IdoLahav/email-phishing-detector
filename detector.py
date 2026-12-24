@@ -2,14 +2,18 @@
 import codecs
 import email
 import email.policy
+import functools
 import ipaddress
 import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from html.parser import HTMLParser
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.request import urlopen
 
 import tldextract
 
@@ -18,6 +22,7 @@ URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
 # No working host name is this long, and Python gets very slow on a long one.
 MAX_HOST_LENGTH = 1000
+MAX_HEADER_LENGTH = 10_000
 # Characters that browsers skip in a host name although they are not format characters.
 SKIPPED_MARKS = {"\u034f", "\u180b", "\u180c", "\u180d", "\u180f",
                  *map(chr, range(0xfe00, 0xfe10)), *map(chr, range(0xe0100, 0xe01f0))}
@@ -37,6 +42,15 @@ POINTS = {
     "link_shortener": 10,
     "link_unusual_tld": 10,
     "link_http": 5,
+    "sender_dmarc_fail": 35,
+    "sender_name_has_other_address": 35,
+    "sender_mixed_letters": 35,
+    "sender_impersonation": 35,
+    "sender_reply_to_differs": 20,
+    "sender_new_domain": 20,
+    "sender_flagged_before": 20,
+    "sender_name_not_in_address": 10,
+    "sender_name_matches_links_only": 10,
 }
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "rebrand.ly",
               "cutt.ly", "rb.gy", "t.ly", "shorturl.at", "tiny.cc", "lnkd.in"}
@@ -52,6 +66,16 @@ LOOK_ALIKES = str.maketrans("01аеорсухіјѕԁһӏкԛԝ", "olaeopcyxijsd
 MIN_NEAR_LENGTH = 7
 # Characters that may surround an address written in the text of a link.
 WRAPPING = " .,;:!?\"'`(){}<>\u00ab\u00bb\u2018\u2019\u201a\u201c\u201d\u201e\u2039\u203a\u05f3\u05f4\uff02\uff07"
+FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com",
+             "me.com", "mac.com", "yahoo.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "mail.com",
+             "walla.co.il"}
+# Words that say nothing about who the sender is.
+GENERIC_WORDS = {"support", "team", "service", "info", "customer", "account", "security", "noreply"}
+EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
+# A sender such as: Name <a@evil.net>, where the name has no quotes.
+UNQUOTED_NAME = re.compile(r'([^<>,"]*)<([^<>@\s]+@[^<>@\s]+)>[^<>,]*')
+DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
+DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 IP_NUMBER = re.compile(r"0x[0-9a-f]+|[0-9]+")
 
 
@@ -89,15 +113,23 @@ class Email:
     auth_results: str
 
 
+def header_text(value: str) -> str:
+    """Turn a header exactly as it was received into printable text."""
+    if len(value) > MAX_HEADER_LENGTH:  # Python is slow on a huge header. The address is at the end.
+        value = value[:MAX_HEADER_LENGTH // 2] + value[-MAX_HEADER_LENGTH // 2:]
+    return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 class SafePolicy(email.policy.EmailPolicy):
     """The default email rules, but a broken header never stops the program."""
 
     def header_fetch_parse(self, name, value):
         """Return the parsed header, or its plain text if Python fails to parse it."""
+        text = header_text(value)
         try:
-            return super().header_fetch_parse(name, value)
+            return super().header_fetch_parse(name, text)
         except Exception:  # Python's header parser can crash on malformed input
-            return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+            return text
 
 
 class HtmlReader(HTMLParser):
@@ -266,6 +298,12 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
 
 def read_address(message, name: str) -> tuple[str, str]:
     """Return the display name and address from a header such as From."""
+    # When an unquoted name holds an address, Python returns that one and drops the real one in the
+    # brackets, so look at the original header.
+    received = [value for header, value in message.raw_items() if header.lower() == name.lower()]
+    match = UNQUOTED_NAME.fullmatch(header_text(received[0])) if received else None
+    if match and "@" in match.group(1):
+        return match.group(1).strip(), match.group(2)
     try:
         first = message[name].addresses[0]
         # Without a domain, addr_spec can be "<>", so take only the part before the "@".
@@ -404,6 +442,10 @@ ORG_DOMAINS = {domain: org["name"] for org in ORGS for domain in org["domains"]}
 # Hebrew names are left out here: some of them are ordinary words inside a domain.
 ORG_NAMES = NameIndex({compact(name): org["name"]
                        for org in ORGS for name in [org["name"], *org["aliases"]] if name.isascii()})
+# For names written in text: every name and alias, including Hebrew, without spaces.
+ORG_NAMES_IN_TEXT = {"".join(skeleton(word) for word in re.findall(r"\w+", name)): org["name"]
+                     for org in ORGS for name in [org["name"], *org["aliases"]]}
+MAX_ORG_WORDS = max(len(name.split()) for org in ORGS for name in [org["name"], *org["aliases"]])
 POPULAR = load_popular(DATA_DIR / "popular_domains.txt")
 
 
@@ -552,3 +594,115 @@ def check_links(email: Email) -> list[Signal]:
         for signal in link_signals(link):
             found.setdefault((signal.id, signal.key), signal)
     return list(found.values())
+
+
+def clean_name(name: str) -> str:
+    """Rewrite a display name the way a reader sees it, without invisible characters."""
+    return unicodedata.normalize("NFKC", remove_invisible(name))
+
+
+def find_org_in_name(name: str) -> str | None:
+    """Return the organization that a display name mentions, or None."""
+    words = [skeleton(word) for word in re.findall(r"\w+", clean_name(name))]
+    for start in range(len(words)):
+        for end in range(start + 1, start + 1 + MAX_ORG_WORDS):
+            org = ORG_NAMES_IN_TEXT.get("".join(words[start:end]))
+            if org:
+                return org
+    return None
+
+
+def impersonation_signals(name: str, domain: str) -> list[Signal]:
+    """Find a known organization that the sender's name or domain pretends to be."""
+    shown = readable(domain) or "no address"
+    signals = {}
+    org = find_org_in_name(name)
+    # Anyone can open a mailbox at a free service, so it proves nothing about the sender.
+    if org and (domain in FREE_MAIL or ORG_DOMAINS.get(domain) != org):
+        signals[org] = Signal("sender_impersonation", "sender",
+                              f"The sender's name mentions {org}, but the email comes from {shown}.", f"org:{org}")
+    org = find_impersonated_org(domain) if domain else None
+    if org and org not in signals:
+        signals[org] = Signal("sender_impersonation", "sender",
+                              f"The sender's domain {shown} looks like {org} but does not belong to it.", f"org:{org}")
+    return list(signals.values())
+
+
+def name_words(name: str) -> list[str]:
+    """Return the words of a display name that can identify the sender."""
+    plain = unicodedata.normalize("NFKD", clean_name(name)).encode("ascii", "ignore").decode().lower()
+    return [word for word in re.findall(r"[a-z]{4,}", plain) if word not in GENERIC_WORDS]
+
+
+def name_signals(email: Email, domain: str) -> list[Signal]:
+    """Compare the sender's name with the sender's address and with the links."""
+    shown = readable(domain) or "no address"
+    other = EMAIL_ADDRESS.search(clean_name(email.sender_name))
+    if other and registered_domain(other.group(1)) != domain:
+        return [Signal("sender_name_has_other_address", "sender",
+                       f"The sender's name shows an address at {readable(other.group(1))}, "
+                       f"but the email comes from {shown}.")]
+    org = ORG_DOMAINS.get(domain)
+    if org and org == find_org_in_name(email.sender_name):  # Google writing from youtube.com is fine
+        return []
+    words = name_words(email.sender_name)
+    if not words or any(word in email.sender_address.lower() for word in words):
+        return []
+    signals = [Signal("sender_name_not_in_address", "sender",
+                      f"The sender's name does not appear in the address, which is at {shown}.")]
+    for link_domain in sorted({registered_domain(link.host) for link in email.links}):
+        if any(word in link_domain.replace("-", "") for word in words):
+            signals.append(Signal("sender_name_matches_links_only", "sender",
+                                  f"The sender's name fits the linked site {readable(link_domain)}, "
+                                  f"but the email comes from {shown}."))
+            break
+    return signals
+
+
+def address_domain(address: str) -> str:
+    """Return the registered domain of an email address, or "" if it has none."""
+    host = normalize_host(address.rpartition("@")[2]) if "@" in address else None
+    return registered_domain(host) if host else ""
+
+
+def check_sender(email: Email) -> list[Signal]:
+    """Check whether the sender really is who the email says."""
+    if not email.has_headers:
+        return []
+    domain = address_domain(email.sender_address)
+    signals = impersonation_signals(email.sender_name, domain)
+    if not signals:  # otherwise these would describe the same deception again
+        if has_mixed_letters(domain):
+            signals.append(Signal("sender_mixed_letters", "sender",
+                                  f"The sender's domain {readable(domain)} mixes letters from different alphabets."))
+        signals += name_signals(email, domain)
+    if DMARC_FAIL.search(email.auth_results):
+        signals.append(Signal("sender_dmarc_fail", "sender",
+                              f"The receiving mail server could not confirm that the email came from "
+                              f"{readable(domain) or 'its sender'} (DMARC failed)."))
+    reply_domain = address_domain(email.reply_to)
+    if reply_domain and reply_domain != domain:
+        signals.append(Signal("sender_reply_to_differs", "sender",
+                              f"Replies go to {readable(reply_domain)}, not to {readable(domain) or 'the sender'}."))
+    return signals
+
+
+@functools.lru_cache(maxsize=1000)  # an error is not remembered, so a failed lookup is tried again
+def registration_date(domain: str) -> datetime:
+    """Ask the public registry (RDAP) when a domain was registered. Raises an error if unknown."""
+    with urlopen(f"https://rdap.org/domain/{domain}", timeout=3) as answer:
+        events = json.loads(answer.read(1_000_000))["events"]
+    text = next(event["eventDate"] for event in events if event["eventAction"] == "registration")
+    date = datetime.fromisoformat(text)
+    return date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+
+
+def domain_age_days(domain: str) -> int | None:
+    """Return how many days ago a domain was registered, or None if that is unknown."""
+    try:
+        domain = domain.encode("idna").decode()
+        if not DOMAIN_NAME.fullmatch(domain):  # nothing but a plain domain may leave the computer
+            return None
+        return (datetime.now(timezone.utc) - registration_date(domain)).days
+    except (OSError, HTTPException, ValueError, LookupError, TypeError, StopIteration):
+        return None
