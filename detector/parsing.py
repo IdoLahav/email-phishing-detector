@@ -6,6 +6,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from itertools import accumulate
 from urllib.parse import SplitResult, unquote, urlsplit
 
 from detector.headers import (InvalidEmail, PlainHeaders, SafeMessage, clean_spaces, decode_bytes, decode_words,
@@ -22,10 +23,8 @@ CONTROL_CHARACTERS = "".join(map(chr, range(33)))  # browsers ignore these aroun
 # Styles that make text invisible: "font-size: 0px" does, "font-size: 0.9em" does not.
 HIDING_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|(?:font-size|opacity|max-height)\s*:\s*0(?![.0]*[1-9])",
                           re.IGNORECASE)
-TAGS_WITHOUT_END = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-                    "track", "wbr"}
-CLOSED_BY_NEXT = {"li", "p", "td", "tr"}  # a new one closes the one before it
 MIN_SPLIT_WORDS = 3  # fewer than this can be an accident
+HIDDEN_LEVELS = 3  # how many levels of hidden text inside hidden text are read separately
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
 
 
@@ -62,97 +61,109 @@ class Email:
     has_split_words: bool = False  # hidden text is planted in the middle of words
 
 
-class OpenTags:
-    """Follow which tags are open, to know whether the current text is hidden."""
-
-    def __init__(self):
-        """Start with no open tags."""
-        self.tags = []  # one (tag, hides its text) pair for every open tag
-        self.counts = Counter()  # how many of each tag are open
-        self.hiding = 0  # how many of the open tags hide their text
-
-    def open(self, tag, attrs):
-        """Add a tag that starts here."""
-        if tag in BLOCK_TAGS:
-            self.close("p")
-        if tag in CLOSED_BY_NEXT:
-            self.close(tag)
-        if tag not in TAGS_WITHOUT_END:
-            hides = "hidden" in attrs or bool(HIDING_STYLE.search(attrs.get("style") or ""))
-            self.tags.append((tag, hides))
-            self.counts[tag] += 1
-            self.hiding += hides
-
-    def close(self, tag):
-        """Remove a tag that ends here, and every tag inside it that was never closed."""
-        while self.counts[tag]:
-            last, hides = self.tags.pop()
-            self.counts[last] -= 1
-            self.hiding -= hides
-            if last == tag:
-                break
-
-
 class HtmlReader(HTMLParser):
-    """Collect the visible text and the links of an HTML page."""
+    """Collect the text and the links of an HTML page, and notice which text is hidden."""
 
     def __init__(self):
         """Start with nothing collected."""
         super().__init__()
-        self.text_pieces = []
+        self.pieces = []  # all the text, in order
         self.text_outside_links = []
-        self.anchors = []  # [href, text pieces, shown text pieces] for every <a> tag
+        self.anchors = []  # [href, first piece, piece after the last] for every <a> tag
         self.inside_link = False
         self.inside_code = False
-        self.shown_pieces = [""]  # the text without the hidden parts
-        self.open_tags = OpenTags()
-        self.hidden_letters = False  # hidden text was found since the last shown text
-        self.split_words = 0
+        self.open_tags = []  # (tag, hides its text, first piece) for every open tag
+        self.open_counts = Counter()  # how many of each tag are open
+        self.level_changes = Counter()  # piece number -> how many more hidden parts cover the text from here on
 
     def handle_starttag(self, tag, attrs):
-        """Remember links, hidden code and line breaks."""
-        self.open_tags.open(tag, dict(attrs))
+        """Remember links, hidden parts, hidden code and line breaks."""
+        attrs = dict(attrs)
+        hides = "hidden" in attrs or bool(HIDING_STYLE.search(attrs.get("style") or ""))
+        self.open_tags.append((tag, hides, len(self.pieces)))
+        self.open_counts[tag] += 1
         if tag in ("script", "style"):
             self.inside_code = True
         elif tag == "a":
-            self.anchors.append([dict(attrs).get("href") or "", [], []])
+            self.end_link()
+            self.anchors.append([attrs.get("href") or "", len(self.pieces), None])
             self.inside_link = True
             self.text_outside_links.append(" ")  # keep the text around the link apart
         elif tag in BLOCK_TAGS:
             self.handle_data(" ")
 
+    def handle_startendtag(self, tag, attrs):
+        """Read "<span/>" like a browser does: as a tag that stays open."""
+        self.handle_starttag(tag, attrs)
+        if tag in ("a", "script", "style"):
+            self.handle_endtag(tag)
+
     def handle_endtag(self, tag):
-        """Notice where links, hidden code and hidden text end."""
-        self.open_tags.close(tag)
+        """Notice where links, hidden parts and hidden code end."""
         if tag in ("script", "style"):
             self.inside_code = False
         elif tag == "a":
-            self.inside_link = False
+            self.end_link()
         elif tag in BLOCK_TAGS:
             self.handle_data(" ")
+        self.close_tag(tag)
 
     def handle_data(self, data):
-        """Keep text that the reader of the email can see."""
+        """Keep text that is not code."""
         if self.inside_code:
             return
-        self.text_pieces.append(data)
-        self.notice_split_word(data)
-        if self.inside_link:
-            self.anchors[-1][1].append(data)
-            if not self.open_tags.hiding:
-                self.anchors[-1][2].append(data)
-        else:
+        self.pieces.append(data)
+        if not self.inside_link:
             self.text_outside_links.append(data)
 
-    def notice_split_word(self, data):
-        """Collect the shown text, and count words with hidden text in their middle."""
-        if self.open_tags.hiding:
-            self.hidden_letters = self.hidden_letters or not data.isspace()
-        elif data:
-            if self.hidden_letters and self.shown_pieces[-1][-1:].isalnum() and data[0].isalnum():
-                self.split_words += 1
-            self.shown_pieces.append(data)
-            self.hidden_letters = False
+    def end_link(self):
+        """Remember where the text of the current link ends."""
+        if self.inside_link:
+            self.anchors[-1][2] = len(self.pieces)
+            self.inside_link = False
+
+    def close_tag(self, tag):
+        """Close a tag and every tag inside it. Only a part that was closed counts as hidden."""
+        while self.open_counts[tag]:
+            last, hides, start = self.open_tags.pop()
+            self.open_counts[last] -= 1
+            if hides:
+                self.level_changes[start] += 1
+                self.level_changes[len(self.pieces)] -= 1
+            if last == tag:
+                break
+
+    def hidden_levels(self):
+        """Return for every piece of text how many hidden parts it is inside."""
+        return list(accumulate(self.level_changes[number] for number in range(len(self.pieces))))
+
+
+def without_hidden(pieces: list[str], levels: list[int], hidden_from: int) -> tuple[str, int]:
+    """Join the text without the pieces from this hidden level on, and count the words that they split."""
+    shown, last, after_hidden, split_words = [], "", False, 0
+    for piece, level in zip(pieces, levels):
+        piece = remove_invisible(piece)
+        if level >= hidden_from:
+            after_hidden = after_hidden or bool(piece.strip())
+        elif piece:
+            split_words += after_hidden and last.isalnum() and piece[0].isalnum()
+            shown.append(piece)
+            last, after_hidden = piece[-1], False
+    return clean_spaces("".join(shown)), split_words
+
+
+def read_versions(pieces: list[str], levels: list[int]) -> tuple[list[str], int]:
+    """Return the full text, then the text without its hidden parts, and how many words the hidden parts split.
+
+    The full text always comes too, so that marking text as hidden cannot keep it from the checks. A sender can also
+    make the whole email look hidden to us but not to a browser, so the deeper hidden levels are removed separately.
+    """
+    versions, most_split = [clean_spaces("".join(pieces))], 0
+    for level in range(1, min(max(levels, default=0), HIDDEN_LEVELS) + 1):
+        text, split_words = without_hidden(pieces, levels, level)
+        versions.append(text)
+        most_split = max(most_split, split_words)
+    return list(dict.fromkeys(versions)), most_split
 
 
 def split_url(url: str) -> SplitResult | None:
@@ -215,16 +226,16 @@ def read_html(html: str) -> tuple[str, list[Link], bool]:
     # "<![" can crash HTMLParser. With a space it is read as a comment, like a browser does.
     reader.feed(html.replace("<![", "<! ["))
     reader.close()
+    reader.end_link()
+    levels = reader.hidden_levels()
     links = []
-    for href, pieces, shown_pieces in reader.anchors:
-        for text in dict.fromkeys(clean_spaces("".join(some)) for some in (pieces, shown_pieces)):
+    for href, start, end in reader.anchors:
+        for text in read_versions(reader.pieces[start:end], levels[start:end])[0]:
             links.append(make_link(href.strip(), text))
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
-    text = clean_spaces("".join(reader.text_pieces))
-    if reader.split_words:  # the full text stays too, so that marking text as hidden cannot keep it from the checks
-        text += "\n" + clean_spaces("".join(reader.shown_pieces))
-    return text, links, reader.split_words >= MIN_SPLIT_WORDS
+    versions, split_words = read_versions(reader.pieces, levels)
+    return "\n".join(versions), links, split_words >= MIN_SPLIT_WORDS
 
 
 def decode_part(part) -> str:

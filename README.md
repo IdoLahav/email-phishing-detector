@@ -109,7 +109,8 @@ These are real malicious emails. Do not open their links or attachments.
 - Wording that avoids the known phrases, or is in a language other than English and Hebrew, is found only by other signs.
 - Real password-reset, sign-in and expiry notices are often marked "worth checking", because they are worded like attacks.
 - A sender's name that contains a site, such as "Wix.com", is marked when the company writes from another domain.
-- Text hidden through a `<style>` block is not recognized as hidden, only text hidden by its own tag.
+- Text hidden through a `<style>` block is not recognized as hidden, only text hidden by its own tag. Deliberately broken
+  HTML can also confuse this check, because it does not read a page exactly like a browser.
 - An attacker can add the headers of a mailing list, so that a reply address on another domain gives no points.
 - QR codes, text inside images, and links inside PDF files are not read.
 - An attack sent from a real account that was broken into, or through a real service such as PayPal, shows few signs.

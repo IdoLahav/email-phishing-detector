@@ -1613,7 +1613,8 @@ def test_one_split_word_is_still_read():
 @pytest.mark.parametrize("before", [
     '<wbr style="display:none">', '<table><col style="display:none"></table>', '<div><p style="display:none">x</div>',
     '<div><span style="display:none">x</div>', '<p style="display:none">x<p>', '<li style="display:none">x<li>',
-    '<b hidden>x</b></b></i>',
+    '<b hidden>x</b></b></i>', '<image style="display:none">', '<keygen hidden>', '<td style="display:none">', '<tr hidden>',
+    '<p style="display:none">x<ul></ul>', '<p style="display:none">x<hr>', '<p style="display:none">x<center></center>',
 ])
 def test_one_hidden_tag_does_not_hide_the_rest(before):
     e = parse_email(make_email("a@x.com", html=before + hidden("display:none")))
@@ -1637,3 +1638,24 @@ def test_long_mbox_line_is_read_quickly(tmp_path):
     start = time.perf_counter()
     list(load_emails(tmp_path))
     assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize("piece", [
+    '<span style="display:none"><br>zq</span>', '<span style="display:none">z<span>q</span>w</span>',
+    '<b><span style="display:none">zq</b>', '<span style="display:none"/>zq</span>', '<div style="display:none">zq</div>',
+    '&shy;<span hidden>zq</span>', '&#8203;<span hidden>zq</span>&#8203;', '<i hidden>z<i hidden>q</i>w</i>',
+])
+def test_ways_to_split_a_word(piece):
+    html = f'<p>Urgent: please con{piece}firm your pass{piece}word <a href="https://evil.example/">pay{piece}pal.com</a></p>'
+    e = parse_email(make_email("a@x.com", html=html))
+    assert [signal.id for signal in check_wording(e)] == ["wording_request_with_pressure", "wording_hidden_text"]
+    assert "link_text_mismatch" in {signal.id for signal in check_links(e)}
+
+
+@pytest.mark.parametrize("start, end", [
+    ('<div style="font-size:0">', "</div>"), ('<p style="display:none">x<hr>', "</p>"), ("<wbr hidden>", "</wbr>"),
+    ("<td hidden><tr hidden>", "</tr></td>"),
+])
+def test_split_words_inside_a_tag_that_looks_hidden(start, end):
+    e = parse_email(make_email("a@x.com", html=start + hidden("display:none") + end))
+    assert {"wording_hidden_text", "wording_request_with_pressure"} <= {signal.id for signal in check_wording(e)}
