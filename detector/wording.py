@@ -110,7 +110,8 @@ def phrases_at(forms: list[list[str]], start: int) -> list[tuple]:
 
 def read_wording(words: list[str]) -> tuple[dict[str, str], str]:
     """Return the requests, as tag -> quote, and a quote of the first pressure phrase, if any."""
-    forms = [word_forms(word) for word in words]
+    forms_of = {word: word_forms(word) for word in set(words)}  # each word is prepared once, however often it repeats
+    forms = [forms_of[word] for word in words]
     requests, pressure, last = {}, "", {}  # last: where each kind of phrase was last seen, and its quote
     for start in range(len(words)):
         for kind, group, end in phrases_at(forms, start):
