@@ -1351,12 +1351,58 @@ def test_hostile_sender_and_subject_are_saved(client):
 
 
 def test_health(client, database):
-    assert client.get("/health").json == {"status": "ok"}
+    assert client.get("/health").json == client.get("/health/database").json == {"status": "ok"}
     with sqlite3.connect(database) as connection:
         connection.execute("DROP TABLE scans")
     connection.close()
-    for response in (client.get("/health"), client.get("/api/scans"), scan(client, FLAGGED)):
+    for response in (client.get("/health/database"), client.get("/api/scans"), scan(client, FLAGGED)):
         assert response.status_code == 503 and response.json["error"]
+    assert client.get("/health").status_code == 200  # a server is not replaced because the database is down
+
+
+@pytest.fixture
+def private(database):
+    """Return a client of a server that has a login."""
+    login = web.Login("team", "right", "key", "https://site.test")
+    return web.create_app(f"sqlite:///{database}", network=False, login=login).test_client()
+
+
+def test_site_needs_the_password(private):
+    assert private.get("/health").status_code == 200
+    for path in ("/", "/api/scans", "/api/scans/1", "/health/database", "/nothing"):
+        refused = private.get(path)
+        assert refused.status_code == 401 and refused.json["error"]
+        assert refused.headers["WWW-Authenticate"].startswith("Basic")
+    for wrong in (("team", "wrong"), ("other", "right"), ("", "")):
+        assert private.get("/api/scans", auth=wrong).status_code == 401
+    assert private.get("/api/scans", auth=("team", "right")).status_code == 200
+
+
+@pytest.mark.parametrize("value", ["", "Basic", "Basic %%%", "Basic /////w==", "Basic dGVhbQ==", "Bearer", "Bearer a=b",
+                                   "Bearer \xe9", "Digest a=b"])
+def test_malformed_login_is_refused(private, value):
+    assert private.post("/api/scan", headers={"Authorization": value}).status_code == 401
+
+
+def test_api_key_only_scans(private):
+    key = {"Authorization": "Bearer key"}
+    assert private.post("/api/scan", headers=key).status_code == 400  # allowed in, but there is no file
+    for path in ("/", "/api/scan", "/api/scans", "/api/scans/1", "/health/database"):
+        assert private.get(path, headers=key).status_code == 401
+
+
+@pytest.mark.parametrize("origin, status", [("https://site.test", 400), (None, 400), ("https://evil.test", 403),
+                                            ("http://site.test", 403), ("null", 403)])
+def test_other_sites_cannot_scan(private, origin, status):
+    headers = {"Origin": origin} if origin else {}
+    assert private.post("/api/scan", auth=("team", "right"), headers=headers).status_code == status
+
+
+def test_without_a_login_only_this_computer_is_answered(client):
+    assert client.get("/api/scans").status_code == 200
+    refused = client.get("/api/scans", environ_base={"REMOTE_ADDR": "10.0.0.5"})
+    assert refused.status_code == 403 and refused.json["error"]
+    assert client.get("/health", environ_base={"REMOTE_ADDR": "10.0.0.5"}).status_code == 200
 
 
 def test_log_holds_no_text_from_the_email(client, monkeypatch, caplog):

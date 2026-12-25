@@ -1,14 +1,18 @@
 """Web server: receives an email file, runs the detector and keeps a history of the scans."""
 import datetime
 import hashlib
+import hmac
+import ipaddress
 import os
 import traceback
+from dataclasses import dataclass
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 from sqlalchemy import JSON, Index, Text, create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
-from werkzeug.exceptions import HTTPException
+from werkzeug.datastructures import WWWAuthenticate
+from werkzeug.exceptions import HTTPException, Unauthorized
 
 from detector import analyze
 from detector.headers import InvalidEmail
@@ -48,6 +52,40 @@ class Scan(Base):
         return {**self.result, **self.summary()}
 
 
+@dataclass(frozen=True, repr=False)  # without repr, the secrets cannot be printed by mistake
+class Login:
+    """Who may use the site. The key is for programs, and it can only scan."""
+    username: str
+    password: str
+    api_key: str
+    site: str  # the address of the site, without a final slash
+
+
+def same(first: str, second: str) -> bool:
+    """Compare two secrets in a time that does not tell how much of them is equal."""
+    return hmac.compare_digest(first.encode(), second.encode())
+
+
+def check_login(login: Login | None) -> None:
+    """Refuse a request that may not enter. Without a login, only this computer may enter."""
+    if request.endpoint == "health":  # the load balancer has no password
+        return
+    if login is None:
+        if not ipaddress.ip_address(request.remote_addr or "0.0.0.0").is_loopback:
+            abort(403, "This server has no password, so it only answers its own computer.")
+        return
+    sent = request.authorization
+    has_key = sent and sent.type == "bearer" and same(sent.token or "", login.api_key)
+    has_password = sent and sent.type == "basic" and same(f"{sent.username}:{sent.password}",
+                                                          f"{login.username}:{login.password}")
+    if not has_password and not (has_key and request.endpoint == "scan"):
+        raise Unauthorized("Enter the username and the password.",
+                           www_authenticate=WWWAuthenticate("basic", {"realm": "Phishing detector"}))
+    # A browser adds the password by itself, also to a form that another site sends here.
+    if request.method == "POST" and request.headers.get("Origin", login.site) != login.site:
+        abort(403, "This request came from another site.")
+
+
 def read_upload() -> bytes:
     """Return the content of the uploaded email file."""
     upload = request.files.get("email")
@@ -79,13 +117,14 @@ def save_scan(engine, result: dict, file_hash: str) -> dict:
         return scan.details()
 
 
-def create_app(database_url: str | None = None, network: bool = True) -> Flask:
+def create_app(database_url: str | None = None, network: bool = True, login: Login | None = None) -> Flask:
     """Build the web server. The history is in SQLite unless DATABASE_URL names another database."""
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE + UPLOAD_EXTRA
     engine = create_engine(database_url or os.environ.get("DATABASE_URL") or "sqlite:///scans.db")
     app.extensions["database"] = engine
     Base.metadata.create_all(engine)
+    app.before_request(lambda: check_login(login))
 
     @app.get("/")
     def page():
@@ -117,7 +156,12 @@ def create_app(database_url: str | None = None, network: bool = True) -> Flask:
 
     @app.get("/health")
     def health():
-        """Tell whether the server and its database work."""
+        """Tell whether the server works. A server is not replaced because its database is down."""
+        return {"status": "ok"}
+
+    @app.get("/health/database")
+    def database_health():
+        """Tell whether the history works."""
         with Session(engine) as session:
             session.execute(select(Scan.id).limit(1))
         return {"status": "ok"}
