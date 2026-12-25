@@ -85,7 +85,7 @@ resource "aws_launch_template" "server" {
     app_secret_id      = local.base.app_secret_arn
     database_secret_id = local.base.database_secret_arn
     database_host      = local.base.database_host
-    cache_host         = aws_elasticache_replication_group.main.primary_endpoint_address
+    cache_host         = local.base.cache_host
   }))
   iam_instance_profile { arn = aws_iam_instance_profile.server.arn }
   credit_specification { cpu_credits = "unlimited" } # a new server has no saved credits, and installing is heavy

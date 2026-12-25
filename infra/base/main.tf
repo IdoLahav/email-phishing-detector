@@ -1,4 +1,4 @@
-# Built ahead of the demo: the network, the database, the secrets, the domain and the alerts.
+# Built ahead of the demo: the network, the database, the cache, the secrets, the domain and the alerts.
 terraform {
   required_version = ">= 1.11" # the first version that can write a secret without keeping it in the state
   required_providers {

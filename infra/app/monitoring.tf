@@ -2,7 +2,7 @@ locals {
   balancer = ["LoadBalancer", aws_lb.main.arn_suffix]
   servers  = ["TargetGroup", aws_lb_target_group.servers.arn_suffix, "LoadBalancer", aws_lb.main.arn_suffix]
   database = ["DBInstanceIdentifier", local.base.database_id]
-  cache    = ["CacheClusterId", tolist(aws_elasticache_replication_group.main.member_clusters)[0]]
+  cache    = ["CacheClusterId", local.base.cache_id]
 
   # One row for each question of the assignment. A chart is a title, how to add up its values, and its metrics.
   charts = [

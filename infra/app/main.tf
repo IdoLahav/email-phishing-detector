@@ -1,4 +1,4 @@
-# Built during the demo: the way out to the internet, the cache, the servers, the load balancer and the monitoring.
+# Built during the demo: the way out to the internet, the servers, the load balancer and the monitoring.
 terraform {
   required_version = ">= 1.11"
   required_providers {

@@ -1,8 +1,9 @@
 resource "aws_elasticache_subnet_group" "main" {
   name       = "phishing-detector"
-  subnet_ids = local.base.private_subnet_ids
+  subnet_ids = [for subnet in aws_subnet.private : subnet.id]
 }
 
+# Built here because it takes 11 minutes, too long for a demo.
 # Remembers the age of domains for all the servers. One node is enough: losing it only makes a scan slower.
 resource "aws_elasticache_replication_group" "main" {
   replication_group_id       = "phishing-detector"
@@ -14,5 +15,5 @@ resource "aws_elasticache_replication_group" "main" {
   transit_encryption_enabled = true
   at_rest_encryption_enabled = true
   subnet_group_name          = aws_elasticache_subnet_group.main.name
-  security_group_ids         = [local.base.security_group_ids["cache"]]
+  security_group_ids         = [aws_security_group.main["cache"].id]
 }
