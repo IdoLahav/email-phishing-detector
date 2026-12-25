@@ -115,8 +115,8 @@ These are real malicious emails. Do not open their links or attachments.
 - QR codes, text inside images, and links inside PDF files are not read.
 - An attack sent from a real account that was broken into, or through a real service such as PayPal, shows few signs.
 - The page has no login. Run it only on your own computer until one is added.
-- An email of 10MB that is only text takes 1 to 2 seconds. One that is built from more than 100,000 different links can take
-  half a minute. Ordinary emails take a small part of a second.
+- An email of 10MB that is only text takes 1 to 2 seconds, or about 6 if it has hidden parts. One that is built from
+  more than 100,000 different links can take half a minute. Ordinary emails take a small part of a second.
 
 ## Files
 

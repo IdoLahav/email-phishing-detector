@@ -1676,11 +1676,32 @@ def test_split_words_inside_many_hidden_tags(wrapper):
     assert {"wording_hidden_text", "wording_request_with_pressure"} <= {signal.id for signal in check_wording(e)}
 
 
-def test_hidden_text_before_a_dot_in_a_link():
-    e = parse_email(make_email("a@x.com", html=f'<a href="https://evil.example/">paypal{HIDDEN}.com</a>'))
-    assert [signal.id for signal in check_links(e)] == ["link_text_mismatch"]
+@pytest.mark.parametrize("text", [
+    f"paypal{HIDDEN}.com", f"paypal.com{HIDDEN}", f"{HIDDEN}paypal.com", 'paypal.com<span hidden> secure</span>',
+    '<span hidden>go </span>paypal.com',
+])
+def test_hidden_text_anywhere_in_a_link(text):
+    e = parse_email(make_email("a@x.com", html=f'<a href="https://evil.example/">{text}</a>'))
+    assert "link_text_mismatch" in {signal.id for signal in check_links(e)}
 
 
-def test_ordinary_hidden_preview_is_not_read_twice():
-    e = parse_email(make_email("a@x.com", html='<div style="display:none">Preview</div><p>Hello there</p>'))
-    assert e.text.count("Hello") == 1
+@pytest.mark.parametrize("split", ["{word}" + HIDDEN, HIDDEN + "{word}"])
+def test_hidden_text_at_the_edge_of_words(split):
+    html = " ".join(split.format(word=word) for word in "urgent please confirm your password".split())
+    e = parse_email(make_email("a@x.com", html=f"<p>{html}</p>"))
+    assert [signal.id for signal in check_wording(e)] == ["wording_request_with_pressure"]
+
+
+@pytest.mark.parametrize("request_first", [True, False])
+def test_other_split_words_do_not_cover_the_request(request_first):
+    request, decoy = hidden("display:none"), "<p>" + f"some{HIDDEN}thing " * 8 + "</p>"
+    inside, outside = (request, decoy) if request_first else (decoy, request)
+    html = f'<div style="font-size:0"><div style="font-size:14px">{inside}</div></div>{outside}'
+    e = parse_email(make_email("a@x.com", html=html))
+    assert "wording_request_with_pressure" in {signal.id for signal in check_wording(e)}
+
+
+@pytest.mark.parametrize("piece", ["Read more<span hidden> here</span>. ", "(<span hidden>was </span>$5) "])
+def test_hidden_text_next_to_punctuation_is_ordinary(piece):
+    e = parse_email(make_email("a@x.com", html=f"<p>{piece * 5}</p>"))
+    assert check_wording(e) == []

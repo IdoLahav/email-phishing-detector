@@ -157,25 +157,25 @@ def without_hidden(pieces: list[str], levels: list[int], hidden_from: int) -> tu
         if level >= hidden_from:
             after_hidden = after_hidden or bool(piece.strip())
         elif piece:
-            split_words += after_hidden and bool(last.strip()) and not piece[0].isspace()
+            split_words += after_hidden and last.isalnum() and piece[0].isalnum()
             shown.append(piece)
             last, after_hidden = piece[-1], False
     return clean_spaces("".join(shown)), split_words
 
 
-def read_shown_text(pieces: list[str], levels: list[int]) -> tuple[str, int]:
-    """Return the text without the hidden parts that split its words, and how many words they split.
+def read_versions(pieces: list[str], levels: list[int]) -> tuple[list[str], int]:
+    """Return the full text and the text without its hidden parts, and how many words the hidden parts split.
 
-    A sender can make the whole email look hidden to us but not to a browser. So hidden parts are removed at several
-    levels, one at a time, and the level that joins the most words is the one that is used.
+    The full text always comes too, so that marking text as hidden cannot keep it from the checks. A sender can also
+    make the whole email look hidden to us but not to a browser, so there is a version for each of several levels.
     """
-    best_text, most_split = "", 0
+    versions, most_split = [clean_spaces("".join(pieces))], 0
     deepest = max(levels, default=0)
     for level in sorted({*range(1, min(deepest, HIDDEN_LEVELS) + 1), deepest} - {0}):
         text, split_words = without_hidden(pieces, levels, level)
-        if split_words > most_split:
-            best_text, most_split = text, split_words
-    return best_text, most_split
+        versions.append(text)
+        most_split = max(most_split, split_words)
+    return list(dict.fromkeys(versions)), most_split
 
 
 def split_url(url: str) -> SplitResult | None:
@@ -242,17 +242,12 @@ def read_html(html: str) -> tuple[str, list[Link], bool]:
     levels = reader.hidden_levels()
     links = []
     for href, start, end in reader.anchors:
-        links.append(make_link(href.strip(), clean_spaces("".join(reader.pieces[start:end]))))
-        shown_text, split_words = read_shown_text(reader.pieces[start:end], levels[start:end])
-        if split_words:
-            links.append(make_link(href.strip(), shown_text))
+        versions, _ = read_versions(reader.pieces[start:end], levels[start:end])
+        links += [make_link(href.strip(), text) for text in versions]
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
-    text = clean_spaces("".join(reader.pieces))
-    shown_text, split_words = read_shown_text(reader.pieces, levels)
-    if split_words:  # the full text stays too, so that marking text as hidden cannot keep it from the checks
-        text += "\n" + shown_text
-    return text, links, split_words >= MIN_SPLIT_WORDS
+    versions, split_words = read_versions(reader.pieces, levels)
+    return "\n".join(versions), links, split_words >= MIN_SPLIT_WORDS
 
 
 def decode_part(part) -> str:
