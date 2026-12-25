@@ -78,18 +78,6 @@ def compact(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def load_popular(path: Path) -> tuple[set[str], NameIndex]:
-    """Read the popular domains, one on each line. Without the file both results are empty."""
-    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-    domains = {line.strip().lower() for line in lines if line.strip()}
-    names = {}
-    for domain in sorted(domains):
-        name = extract_domain(domain).domain.replace("-", "")
-        if len(name) >= MIN_NEAR_LENGTH:
-            names[name] = domain
-    return domains, NameIndex(names)
-
-
 ORGS = json.loads((DATA_DIR / "known_orgs.json").read_text(encoding="utf-8"))
 ORG_DOMAINS = {domain: org["name"] for org in ORGS for domain in org["domains"]}  # domain -> owner
 # Hebrew names are left out here: some of them are ordinary words inside a domain.
@@ -99,7 +87,6 @@ ORG_NAMES = NameIndex({compact(name): org["name"]
 ORG_NAMES_IN_TEXT = {"".join(skeleton(word) for word in re.findall(r"\w+", name)): org["name"]
                      for org in ORGS for name in [org["name"], *org["aliases"]]}
 LONGEST_ORG_NAME = max(map(len, ORG_NAMES_IN_TEXT))
-POPULAR = load_popular(DATA_DIR / "popular_domains.txt")
 
 
 def decode_label(label: str) -> str:
@@ -139,7 +126,7 @@ def find_name_in_host(host: str) -> str | None:
 
 
 def find_impersonated_org(host: str) -> str | None:
-    """Return the organization or popular domain that a host pretends to be, or None."""
+    """Return the organization that a host pretends to be, or None."""
     host = host.lower().rstrip(".")
     domain = registered_domain(host)
     if domain in ORG_DOMAINS or is_ip_address(host):
@@ -147,12 +134,8 @@ def find_impersonated_org(host: str) -> str | None:
     decoded = decode_host(host)
     parts = extract_domain(decoded)
     name = parts.domain.replace("-", "")
-    popular_domains, popular_names = POPULAR
-    is_popular = domain in popular_domains  # a popular domain is not a copy of another one
     # The ending is left out: only the owner of a name can register an ending such as ".google".
-    return ((None if is_popular else ORG_NAMES.find(name))
-            or find_name_in_host(decoded.removesuffix(parts.suffix))
-            or (None if is_popular else popular_names.find(name)))
+    return ORG_NAMES.find(name) or find_name_in_host(decoded.removesuffix(parts.suffix))
 
 
 def has_mixed_letters(host: str) -> bool:

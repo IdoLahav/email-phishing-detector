@@ -46,6 +46,7 @@ def analyze_all(emails: Iterable[bytes]) -> tuple[list[Result], int]:
 def summarize(results: list[Result], unreadable: int) -> dict:
     """Return the number of emails, and the share that reached each score."""
     def share(score):
+        """Return the part of the emails that reached a score."""
         return sum(result.score >= score for result in results) / len(results) if results else 0.0
 
     return {"emails": len(results), "unreadable": unreadable,

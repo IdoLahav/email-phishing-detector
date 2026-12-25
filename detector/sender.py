@@ -58,7 +58,7 @@ def impersonation_signals(name: str, domain: str) -> list[Signal]:
     org = find_impersonated_org(domain) if domain else None
     if org and org not in signals:
         signals[org] = Signal("sender_impersonation", "sender",
-                              f"The sender's domain {shown} looks like {org} but does not belong to it.", f"org:{org}")
+                              f"The sender's domain {shown} looks like {org} but is not on our list of its sites.", f"org:{org}")
     return list(signals.values())
 
 

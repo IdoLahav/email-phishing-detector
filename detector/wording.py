@@ -65,7 +65,8 @@ PRESSURE = (
 # A phrase soon after one of these is harmless: "we never ask you to send...", "if you notice unusual activity".
 HARMLESS_AFTER = {
     "action": "never ask you, not ask you, won't ask you, never request, לא נבקש, לא תתבקש, לא תתבקשו",
-    "pressure": "if you notice, if you see any, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
+    "pressure": "no action needed, no action required, no further action needed, no further action required, "
+                "לא נדרשת פעולה, if you notice, if you see any, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
 }
 # A greeting such as "Dear customer" or "Hi dana@example.com". Real companies usually know the reader's name.
 NO_NAME = re.compile(r"\b(?:dear|hi|hello|attention) (?:valued |esteemed )?(?:(?:customer|user|client|member|subscriber|"

@@ -75,8 +75,8 @@ def link_signals(link: Link) -> list[Signal]:
         add("link_text_mismatch", f"A link shows {readable(other)} but opens {shown}.")
     org = find_impersonated_org(link.host)
     if org:
-        add("link_impersonation", f"A link goes to {shown}, which does not belong to {org} "
-            f"but has an address made to look like it.", f"org:{org}")
+        add("link_impersonation", f"A link goes to {shown}, which looks like {org} "
+            f"but is not on our list of its sites.", f"org:{org}")
     elif has_mixed_letters(link.host):
         add("link_mixed_letters", f"A link goes to {shown}, which mixes letters from different alphabets.", f"mixed:{shown}")
     if is_ip_address(link.host):

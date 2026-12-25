@@ -61,7 +61,7 @@ PHISHING_SCORE = 60  # from this score on, the email is likely phishing
 IMPERSONATION = {"sender_impersonation", "sender_mixed_letters", "sender_name_has_other_address", "sender_dmarc_fail"}
 ADVICE = {
     "Malicious attachment": "Do not open the attached file.",
-    "Credential theft": "Do not use the link. Open the site yourself and sign in there.",
+    "Credential theft": "Do not reply or use any link. Open the site yourself and sign in there.",
     "Payment fraud": "Do not pay. Call the sender on a phone number you already know.",
     "Impersonation": "Do not reply. Contact the organization directly.",
 }

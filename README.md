@@ -74,7 +74,7 @@ text, and no more points for ordinary mailing lists.
   mailing lists, so false alarms on modern newsletters and account notices are probably more common than 2%.
 - All the phishing was sent to one person. A quarter of it shows that person's own domain in the sender's name. Without
   that one sign, the improvement half would have reached 70% instead of 78%.
-- A review after the final measurement led to small fixes, mainly against tricks with hidden text. The final half was not
+- A review after the final measurement led to small fixes, mainly for hidden text and for links that were not read. The final half was not
   measured again. On the improvement half they changed each result by less than half a point.
 - Similar emails from one campaign can fall in both halves, which makes the result look a little better.
 - The internet check was off, and there was no Hebrew collection to measure.
@@ -112,10 +112,13 @@ These are real malicious emails. Do not open their links or attachments.
 - Text hidden through a `<style>` block is not recognized as hidden, only text hidden by its own tag. Deliberately broken
   HTML can also confuse this check, because it does not read a page exactly like a browser.
 - An attacker can add the headers of a mailing list, so that a reply address on another domain gives no points.
+- Mail security services such as Microsoft Safe Links rewrite links. The tool sees only the service's address, so it can
+  report a mismatch that is not real, or miss where the link really leads.
+- In a forwarded email, the text, links and files are checked, but not its original sender.
 - QR codes, text inside images, and links inside PDF files are not read.
 - An attack sent from a real account that was broken into, or through a real service such as PayPal, shows few signs.
 - The page has no login. Run it only on your own computer until one is added.
-- Ordinary emails take a small part of a second, and 10MB of plain text takes 1 to 2 seconds. A 10MB email that is built
+- Ordinary emails take a small part of a second, and 10MB of plain text takes 1 to 3 seconds. A 10MB email that is built
   to be slow, with many levels of hidden text or more than 100,000 links, can take 15 to 40 seconds and 1GB of memory.
 
 ## Files

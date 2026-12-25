@@ -5,11 +5,14 @@ import email
 import email.policy
 import io
 import json
+import quopri
+import re
 import sqlite3
 import time
 import tracemalloc
 import zipfile
 from email.message import EmailMessage
+from pathlib import Path
 
 import pytest
 
@@ -338,22 +341,6 @@ def test_known_organizations_include_the_required_ones_with_hebrew_names():
     assert required <= aliases.keys()
     assert all(any(not alias.isascii() for alias in aliases[name]) for name in required)
     assert "Discount" not in aliases["Discount Bank"]
-
-
-def test_popular_domains(monkeypatch, tmp_path):
-    path = tmp_path / "popular.txt"
-    path.write_text("wikipedia.org\nshopify.com\nwikipedla.com\nimgur.com\n", encoding="utf-8")
-    monkeypatch.setattr(names, "POPULAR", names.load_popular(path))
-    assert find_impersonated_org("wikipedia.org") is None
-    assert find_impersonated_org("wikipedla.com") is None  # on the list, so not a copy
-    assert find_impersonated_org("wikipbdia.com") == "wikipedia.org"
-    assert find_impersonated_org("sh0pify.net") == "shopify.com"
-    assert find_impersonated_org("imgvr.com") is None  # short names are not compared
-
-
-def test_missing_popular_list_is_allowed(tmp_path):
-    domains, index = names.load_popular(tmp_path / "missing.txt")
-    assert domains == set() and index.find("wikipedia") is None
 
 
 def test_broken_link_does_not_hide_others():
@@ -1710,3 +1697,119 @@ def test_hidden_text_next_to_punctuation_is_ordinary(piece):
 def test_versions_of_a_text_do_not_form_new_phrases():
     html = "<div hidden>Preview</div><p>Account news: nothing changed this month, see you soon. To stop these, change</p>"
     assert check_wording(parse_email(make_email("a@x.com", html=html))) == []
+
+
+@pytest.mark.parametrize("address, host", [
+    ("www.paypa1.com/login", "www.paypa1.com"), ("paypa1.com/login", "paypa1.com"), ("(www.paypa1.com).", "www.paypa1.com"),
+    ("WWW.Paypa1.com", "www.paypa1.com"), ("www.paypal.com.evil.top/login", "www.paypal.com.evil.top"),
+])
+@pytest.mark.parametrize("is_html", [False, True])
+def test_address_without_https_is_a_link(address, host, is_html):
+    text = f"Confirm your password at {address} now"
+    e = parse_email(make_email("a@x.com", body=text, html=f"<p>{text}</p>" if is_html else None))
+    assert {link.host for link in e.links} == {host}
+    assert "link_impersonation" in {signal.id for signal in check_links(e)}
+    assert "link_http" not in {signal.id for signal in check_links(e)}
+
+
+@pytest.mark.parametrize("text", [
+    "and/or", "see src/main.py/x", "dana@paypa1.com/x", "version 2.5/3.1", "www.", "README.nope/a",
+])
+def test_ordinary_text_is_not_a_link(text):
+    assert parse_email(make_email("a@x.com", body=text)).links == []
+
+
+@pytest.mark.parametrize("html", [
+    '<img usemap="#m"><map name="m"><area href="http://192.0.2.10/l"></map>',
+    '<form action="http://192.0.2.10/l"><input type="password"></form>',
+    '<base href="http://192.0.2.10/"><a href="login">paypal.com</a>', '<base href="http://192.0.2.10/"><form action="/l">',
+])
+def test_other_kinds_of_html_links(html):
+    assert "link_ip" in {signal.id for signal in check_links(parse_email(make_email("a@x.com", html=html)))}
+
+
+def test_base_does_not_change_full_links():
+    html = '<base href="http://[bad"><a href="https://a.example/">x</a><base href="http://192.0.2.10/"><a href="mailto:a@x.com">y</a>'
+    assert {link.host for link in parse_email(make_email("a@x.com", html=html)).links} == {"a.example"}
+
+
+@pytest.mark.parametrize("header", [
+    "Content-Type: message/rfc822", "Content-Type: application/octet-stream; name=a.eml",
+    "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=A.EML",
+])
+@pytest.mark.parametrize("coding", ["base64", "quoted-printable", "7bit"])
+def test_attached_email_is_read(header, coding):
+    inner = make_email("b@y.com", body="Urgent: confirm your password at http://192.0.2.10/l",
+                       attachments=[("invoice.pdf.exe", b"MZ\x00")])
+    encode = {"base64": base64.encodebytes, "quoted-printable": quopri.encodestring, "7bit": bytes}[coding]
+    raw = f"From: a@x.com\r\n{header}\r\nContent-Transfer-Encoding: {coding}\r\n\r\n".encode() + encode(inner)
+    found = {signal.id for signal in analyze(raw, network=False).signals}
+    assert {"link_ip", "wording_request_with_pressure", "file_double_extension"} <= found
+
+
+def test_many_attached_emails_inside_each_other_are_refused():
+    raw = b"hi"
+    for _ in range(40):
+        raw = b"From: a@x.com\r\nContent-Type: application/octet-stream; name=a.eml\r\n\r\n" + raw
+    with pytest.raises(InvalidEmail):
+        parse_email(raw)
+
+
+@pytest.mark.parametrize("change", [
+    lambda raw: b"\r\n \r\n" + raw, lambda raw: b"Original message\r\n" + raw, lambda raw: b"Original message\n\n" + raw,
+])
+def test_text_before_the_headers_does_not_hide_the_email(change):
+    raw = Path("samples/hebrew_bank.eml").read_bytes()
+    assert analyze(change(raw), network=False).score == analyze(raw, network=False).score
+
+
+def test_first_line_before_the_headers_is_read_too():
+    e = parse_email(b"Confirm at http://192.0.2.10/l\nFrom: a@x.com\n\nhi")
+    assert e.sender_address == "a@x.com" and e.links[0].host == "192.0.2.10" and "Confirm" in e.text
+
+
+def test_email_without_a_sender_is_still_read():
+    raw = re.sub(rb"(?m)^From:.*\n", b"", Path("samples/disguised_file.eml").read_bytes())
+    r = analyze(raw, network=False)
+    assert r.score >= 60 and "Sender" in r.not_checked and "Attachments" not in r.not_checked
+
+
+@pytest.mark.parametrize("encoding", ["windows-1255", "utf-16", "utf-8-sig"])
+def test_hebrew_text_file_in_other_encodings(encoding):
+    assert "הזן סיסמה" in parse_email("שלום, הזן סיסמה".encode(encoding)).text
+
+
+@pytest.mark.parametrize("url", ["https://outlook.office365.com/mail", "https://www.ebay.co.uk/x", "https://www.google.ca/"])
+def test_more_official_domains(url):
+    assert check_links(parse_email(make_email("a@x.com", body=url))) == []
+
+
+@pytest.mark.parametrize("text", [
+    "If this was you, no action needed.", "No further action required", "No action required",
+])
+def test_no_action_needed_is_not_pressure(text):
+    assert not read_pressure(text)
+
+
+def test_action_needed_is_pressure():
+    assert read_pressure("Action needed") and read_pressure("No action means your account will be suspended")
+
+
+def read_pressure(text):
+    """Tell whether the wording check finds pressure in a text."""
+    return "wording_pressure" in {signal.id for signal in check_wording(parse_email(make_email("a@x.com", body=text)))}
+
+
+@pytest.mark.parametrize("coded", [b"", b"A", b"!!!!", b"=", b"\xff\xfe: x\n\n=ZZ", "שלום".encode(), b"From: x\n\nQQ"])
+@pytest.mark.parametrize("coding", [b"base64", b"quoted-printable", b"x-unknown"])
+def test_broken_attached_email_does_not_crash(coded, coding):
+    raw = b"From: a@x.com\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: " + coding + b"\r\n\r\n" + coded
+    assert parse_email(raw).sender_address == "a@x.com"
+
+
+@pytest.mark.parametrize("text", ["a." * 1_000_000, "a-" * 1_000_000, "www." * 500_000, "a.co/" * 400_000, "a b.co/x " * 200_000,
+                                  "\n" * 2_000_000 + "x", "x" * 2_000_000 + "\nFrom"])
+def test_addresses_in_long_text_are_found_quickly(text):
+    start = time.perf_counter()
+    parse_email(text.encode())
+    assert time.perf_counter() - start < 8

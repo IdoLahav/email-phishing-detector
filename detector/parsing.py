@@ -4,17 +4,22 @@ import email
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
+from email.errors import MissingHeaderBodySeparatorDefect
 from html.parser import HTMLParser
 from itertools import accumulate
-from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urljoin, urlsplit
 
 from detector.headers import (InvalidEmail, PlainHeaders, SafeMessage, clean_spaces, decode_bytes, decode_words,
                               read_addresses, read_sender, remove_invisible)
-from detector.names import is_ip_address
+from detector.names import extract_domain, is_ip_address
 
+TOO_NESTED = "The email has too many messages nested inside each other."
 MAX_FILE_SIZE = 10 * 1024 * 1024
 URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
+# Mail programs also turn "www.site.com" and "site.com/page" into links.
+BARE_ADDRESS = re.compile(r"""(?<![\w@./-])(?:www\.|(?:[\w-]+\.)+[^\W\d_]{2,}/)[^\s<>"']+""", re.IGNORECASE)
 # The start of a URL: "https://", then the user and host part, then everything else.
 URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
 # No working host name is this long, and Python gets very slow on a long one.
@@ -30,6 +35,10 @@ BETWEEN_VERSIONS = "\n" + "x " * 10  # keeps the words of two versions too far a
 EMPTY_TAGS = {"area", "base", "basefont", "bgsound", "br", "col", "embed", "hr", "image", "img", "input", "keygen",
               "link", "meta", "param", "source", "track", "wbr"}
 TABLE_PARTS = {"caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"}  # ignored outside a table
+MAX_ATTACHED_LEVELS = 10  # emails attached inside each other
+# Headers that show that a file is an email, even if its sender is missing.
+EMAIL_HEADERS = ("From", "Received", "Return-Path", "Message-ID", "MIME-Version", "Content-Type")
+LINE_BEFORE_HEADERS = re.compile(rf"([^\n]*\n)\s*(?=(?:{'|'.join(EMAIL_HEADERS)}):)".encode(), re.IGNORECASE)
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
 
 
@@ -75,6 +84,8 @@ class HtmlReader(HTMLParser):
         self.pieces = []  # all the text, in order
         self.text_outside_links = []
         self.anchors = []  # [href, first piece, piece after the last] for every <a> tag
+        self.other_links = []  # addresses that a clickable part of a picture or a form leads to
+        self.base = ""  # the address that short links such as "login" continue
         self.inside_link = False
         self.inside_code = False
         self.open_tags = []  # (tag, hides its text, first piece) for every open tag
@@ -95,6 +106,10 @@ class HtmlReader(HTMLParser):
             self.anchors.append([attrs.get("href") or "", len(self.pieces), None])
             self.inside_link = True
             self.text_outside_links.append(" ")  # keep the text around the link apart
+        elif tag in ("area", "form"):
+            self.other_links.append(attrs.get("href" if tag == "area" else "action") or "")
+        elif tag == "base" and not self.base and make_link(attrs.get("href") or ""):
+            self.base = attrs["href"]
         elif tag in BLOCK_TAGS:
             self.handle_data(" ")
 
@@ -152,16 +167,16 @@ class HtmlReader(HTMLParser):
 
 def without_hidden(pieces: list[str], levels: list[int], hidden_from: int) -> tuple[str, int]:
     """Join the text without the pieces from this hidden level on, and count the words that they split."""
-    shown, last, after_hidden, split_words = [], "", False, 0
+    shown, last, after_hidden, split_count = [], "", False, 0
     for piece, level in zip(pieces, levels):
         piece = remove_invisible(piece)
         if level >= hidden_from:
             after_hidden = after_hidden or bool(piece.strip())
         elif piece:
-            split_words += after_hidden and last.isalnum() and piece[0].isalnum()
+            split_count += after_hidden and last.isalnum() and piece[0].isalnum()
             shown.append(piece)
             last, after_hidden = piece[-1], False
-    return clean_spaces("".join(shown)), split_words
+    return clean_spaces("".join(shown)), split_count
 
 
 def read_versions(pieces: list[str], levels: list[int]) -> tuple[list[str], int]:
@@ -173,9 +188,9 @@ def read_versions(pieces: list[str], levels: list[int]) -> tuple[list[str], int]
     versions, most_split = [clean_spaces("".join(pieces))], 0
     deepest = max(levels, default=0)
     for level in sorted({*range(1, min(deepest, HIDDEN_LEVELS) + 1), deepest} - {0}):
-        text, split_words = without_hidden(pieces, levels, level)
+        text, split_count = without_hidden(pieces, levels, level)
         versions.append(text)
-        most_split = max(most_split, split_words)
+        most_split = max(most_split, split_count)
     return list(dict.fromkeys(versions)), most_split
 
 
@@ -214,6 +229,18 @@ def make_link(url: str, text: str = "") -> Link | None:
     return Link(url, host, text) if host else None
 
 
+def make_html_link(href: str, base: str, text: str = "") -> Link | None:
+    """Build a Link from an HTML page, where a short address such as "login" continues the base address."""
+    href = href.strip()
+    link = make_link(href, text)
+    if link or not base or not href:
+        return link
+    try:
+        return make_link(urljoin(base, href), text)
+    except ValueError:
+        return None
+
+
 def trim_url(url: str) -> str:
     """Remove what follows a URL in a sentence, but keep the "]" that closes an IPv6 address."""
     extra_brackets = url.count("]") - url.count("[")  # counted once, so long input stays fast
@@ -229,8 +256,12 @@ def trim_url(url: str) -> str:
 
 def links_in_text(text: str) -> list[Link]:
     """Find the URLs written in plain text."""
-    urls = [trim_url(url) for url in URL_PATTERN.findall(text)]
-    return [link for link in map(make_link, urls) if link]
+    links = [make_link(trim_url(url)) for url in URL_PATTERN.findall(text)]
+    for address in BARE_ADDRESS.findall(URL_PATTERN.sub(" ", text)):
+        link = make_link("//" + trim_url(address))
+        if link and extract_domain(link.host).top_domain_under_public_suffix:  # "file.txt/x" is not a site
+            links.append(link)
+    return [link for link in links if link]
 
 
 def read_html(html: str) -> tuple[str, list[Link], bool]:
@@ -244,11 +275,12 @@ def read_html(html: str) -> tuple[str, list[Link], bool]:
     links = []
     for href, start, end in reader.anchors:
         versions, _ = read_versions(reader.pieces[start:end], levels[start:end])
-        links += [make_link(href.strip(), text) for text in versions]
+        links += [make_html_link(href, reader.base, text) for text in versions]
+    links += [make_html_link(address, reader.base) for address in reader.other_links]
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
-    versions, split_words = read_versions(reader.pieces, levels)
-    return BETWEEN_VERSIONS.join(versions), links, split_words >= MIN_SPLIT_WORDS
+    versions, split_count = read_versions(reader.pieces, levels)
+    return BETWEEN_VERSIONS.join(versions), links, split_count >= MIN_SPLIT_WORDS
 
 
 def decode_part(part) -> str:
@@ -275,10 +307,44 @@ def make_attachment(part) -> Attachment:
     return Attachment(first, part.get_content_type(), part.get_payload(decode=True) or b"", others)
 
 
+def read_message(raw: bytes) -> SafeMessage:
+    """Split the bytes of an email into headers and parts."""
+    return email.message_from_bytes(raw, policy=PlainHeaders(message_factory=SafeMessage))
+
+
+def attached_email(part) -> SafeMessage | None:
+    """Return the email inside an attached file, if Python did not already open it."""
+    if part.get_content_type() == "message/rfc822" and part.is_multipart():
+        coding = part.get("Content-Transfer-Encoding", "").lower()
+        coded = part.get_payload(0)  # Python took the coded text for an email, so put its lines together again
+        if coding not in ("base64", "quoted-printable") or coded.is_multipart():
+            return None
+        lines = [f"{name}: {value}" for name, value in coded.raw_items()]
+        if not any(isinstance(defect, MissingHeaderBodySeparatorDefect) for defect in coded.defects):
+            lines.append("")
+        raw = "\n".join([*lines, coded.get_payload()]).encode("utf-8", "surrogateescape").lstrip()
+        as_file = read_message(f"Content-Transfer-Encoding: {coding}\n\n".encode() + raw)
+        return read_message(as_file.get_payload(decode=True))
+    if not part.is_multipart() and any(name.lower().endswith(".eml") for name in part.file_names()):
+        return read_message(part.get_payload(decode=True) or b"")
+    return None
+
+
+def all_parts(message, level: int = 0) -> Iterator[SafeMessage]:
+    """Go over every part of an email, and of the emails attached to it."""
+    if level > MAX_ATTACHED_LEVELS:
+        raise InvalidEmail(TOO_NESTED)
+    for part in message.walk():
+        yield part
+        inner = attached_email(part)
+        if inner:
+            yield from all_parts(inner, level + 1)
+
+
 def read_parts(message) -> tuple[str, list[Link], list[Attachment], bool]:
     """Collect text, links and attachments from all parts, and whether hidden text splits words."""
     texts, links, attachments, has_split_words = [], [], [], False
-    for part in message.walk():
+    for part in all_parts(message):
         if part.is_multipart():  # a container: walk() visits what is inside it
             if is_file(part):  # such as a forwarded email, which has a name of its own
                 attachments.append(make_attachment(part))
@@ -307,27 +373,41 @@ def read_mailing_list(message) -> str:
 
 
 def body_only_email(raw: bytes) -> Email:
-    """Treat a file without a sender as the text of a message."""
-    text = raw.decode("utf-8", errors="replace")
+    """Treat a file without the headers of an email as the text of a message."""
+    try:
+        text = raw.decode("utf-8")
+    except ValueError:  # the older encoding of Hebrew text files on Windows
+        text = raw.decode("windows-1255", errors="replace")
     return Email(False, "", "", "", "", text, links_in_text(text), [], "")
+
+
+def has_email_headers(message) -> bool:
+    """Tell whether a file begins with the headers of an email."""
+    return any(header in message for header in EMAIL_HEADERS)
 
 
 def parse_email(raw: bytes) -> Email:
     """Turn the bytes of an email file into an Email."""
     if len(raw) > MAX_FILE_SIZE:
         raise InvalidEmail("The file is larger than 10MB.")
-    raw = raw.removeprefix(codecs.BOM_UTF8)
-    if not raw.strip():
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):  # a text file that Windows calls "Unicode"
+        raw = raw.decode("utf-16", errors="replace").encode("utf-8", errors="replace")
+    raw = raw.removeprefix(codecs.BOM_UTF8).lstrip()  # an empty line at the start would hide the headers
+    if not raw:
         raise InvalidEmail("The file is empty.")
     if b"\x00" in raw:
         raise InvalidEmail("The file is binary, not an email.")
     try:
-        message = email.message_from_bytes(raw, policy=PlainHeaders(message_factory=SafeMessage))
-        if "From" not in message:
+        message, first_line = read_message(raw), b""
+        match = LINE_BEFORE_HEADERS.match(raw)
+        if match and not has_email_headers(message):
+            message, first_line = read_message(raw[match.end():]), match.group(1)
+        if not has_email_headers(message):
             return body_only_email(raw)
         text, links, attachments, has_split_words = read_parts(message)
+        before = body_only_email(first_line)
     except RecursionError:
-        raise InvalidEmail("The email has too many messages nested inside each other.")
+        raise InvalidEmail(TOO_NESTED)
     sender_name, sender_address = read_sender(message.get("From", ""))
     return Email(
         has_headers=True,
@@ -335,8 +415,8 @@ def parse_email(raw: bytes) -> Email:
         sender_address=sender_address,
         reply_to=read_addresses(message.get("Reply-To", "")),
         subject=decode_words(message.get("Subject", "")),
-        text=text,
-        links=links,
+        text=before.text + text,
+        links=before.links + links,
         attachments=attachments,
         auth_results=message.get("Authentication-Results", ""),
         mailing_list=read_mailing_list(message),
