@@ -5,16 +5,20 @@ import email
 import email.policy
 import io
 import json
+import os
 import quopri
 import re
 import sqlite3
 import time
 import tracemalloc
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from pathlib import Path
 
+import psycopg
 import pytest
+from sqlalchemy import create_engine, event
 
 import app as web
 import detector
@@ -1235,8 +1239,32 @@ def database(tmp_path):
 
 
 @pytest.fixture
-def client(database):
+def postgres_url():
+    """Return the address of an empty Postgres database. The test is skipped when there is none."""
+    url = os.environ.get("TEST_DATABASE_URL") or pytest.skip("TEST_DATABASE_URL is not set")
+    engine = create_engine(url)
+    web.Base.metadata.drop_all(engine)
+    engine.dispose()
+    return url
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def database_url(request, database):
+    """Return the address of an empty history, once for every kind of database."""
+    return f"sqlite:///{database}" if request.param == "sqlite" else request.getfixturevalue("postgres_url")
+
+
+@pytest.fixture
+def client(database_url):
     """Return a client that sends requests to the web server without a network."""
+    server = web.create_app(database_url, network=False)
+    yield server.test_client()
+    server.extensions["database"].dispose()
+
+
+@pytest.fixture
+def sqlite_client(database):
+    """Return a client for a test that opens the history file itself."""
     return web.create_app(f"sqlite:///{database}", network=False).test_client()
 
 
@@ -1274,9 +1302,9 @@ def test_scan_time_is_utc(client):
     assert abs(datetime.datetime.now(datetime.UTC) - saved) < datetime.timedelta(minutes=1)
 
 
-def test_history_survives_a_restart(client, database):
+def test_history_survives_a_restart(client, database_url):
     saved = scan(client, FLAGGED).json
-    restarted = web.create_app(f"sqlite:///{database}", network=False).test_client()
+    restarted = web.create_app(database_url, network=False).test_client()
     assert restarted.get(f"/api/scans/{saved['id']}").json == saved
 
 
@@ -1335,8 +1363,8 @@ def test_same_file_gets_the_same_score(client):
     assert (first["score"], first["signals"]) == (second["score"], second["signals"])
 
 
-def test_email_body_is_not_saved(client, database):
-    scan(client, make_email("a@x.com", subject="Shown", body="zebraword", attachments=[("a.txt", b"lionword")]))
+def test_email_body_is_not_saved(sqlite_client, database):
+    scan(sqlite_client, make_email("a@x.com", subject="Shown", body="zebraword", attachments=[("a.txt", b"lionword")]))
     saved = database.read_bytes()
     assert b"Shown" in saved
     assert b"zebraword" not in saved and b"lionword" not in saved
@@ -1350,14 +1378,14 @@ def test_hostile_sender_and_subject_are_saved(client):
     assert all(len(row[name]) < 300 and row[name].isprintable() for name in ("sender", "subject"))
 
 
-def test_health(client, database):
-    assert client.get("/health").json == client.get("/health/database").json == {"status": "ok"}
+def test_health(sqlite_client, database):
+    assert sqlite_client.get("/health").json == sqlite_client.get("/health/database").json == {"status": "ok"}
     with sqlite3.connect(database) as connection:
         connection.execute("DROP TABLE scans")
     connection.close()
-    for response in (client.get("/health/database"), client.get("/api/scans"), scan(client, FLAGGED)):
+    for response in (sqlite_client.get("/health/database"), sqlite_client.get("/api/scans"), scan(sqlite_client, FLAGGED)):
         assert response.status_code == 503 and response.json["error"]
-    assert client.get("/health").status_code == 200  # a server is not replaced because the database is down
+    assert sqlite_client.get("/health").status_code == 200  # a server is not replaced because the database is down
 
 
 @pytest.fixture
@@ -1421,6 +1449,35 @@ def test_database_can_be_chosen_by_a_setting(database, monkeypatch):
     assert database.exists()
 
 
+def test_server_starts_while_the_database_is_down():
+    server = web.create_app("postgresql+psycopg://a:b@127.0.0.1:1/x", network=False).test_client()
+    assert server.get("/health").status_code == 200
+    for response in (server.get("/api/scans"), server.get("/health/database"), scan(server, FLAGGED)):
+        assert response.status_code == 503 and response.json["error"]
+
+
+def test_history_works_after_the_database_returns(postgres_url):
+    server = web.create_app(postgres_url, network=False)
+    engine = server.extensions["database"]
+
+    def refuse(*args):
+        raise psycopg.OperationalError("the database is down")
+
+    event.listen(engine, "do_connect", refuse)
+    assert server.test_client().get("/api/scans").status_code == 503
+    event.remove(engine, "do_connect", refuse)
+    assert server.test_client().get("/api/scans").status_code == 200
+
+
+def test_servers_that_start_together_create_one_table(postgres_url):
+    def first_answer(_):
+        """Start a server and return its answer to the first request."""
+        return web.create_app(postgres_url, network=False).test_client().get("/api/scans").status_code
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(first_answer, range(8))) == [200] * 8
+
+
 def test_no_database_connection_is_held_during_the_network_check(database, monkeypatch):
     server = web.create_app(f"sqlite:///{database}")
     in_use = []
@@ -1429,7 +1486,7 @@ def test_no_database_connection_is_held_during_the_network_check(database, monke
     assert in_use == [0]
 
 
-def test_flagged_sender_is_found_with_an_index(client, database):
+def test_flagged_sender_is_found_with_an_index(sqlite_client, database):
     connection = sqlite3.connect(database)
     plan = connection.execute("EXPLAIN QUERY PLAN SELECT id FROM scans WHERE sender_address = 'a' AND score >= 60").fetchall()
     connection.close()

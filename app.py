@@ -8,7 +8,7 @@ import traceback
 from dataclasses import dataclass
 
 from flask import Flask, abort, jsonify, request, send_from_directory
-from sqlalchemy import JSON, Index, Text, create_engine, select
+from sqlalchemy import JSON, Engine, Index, Text, create_engine, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from werkzeug.datastructures import WWWAuthenticate
@@ -21,6 +21,7 @@ from detector.scoring import PHISHING_SCORE
 
 LISTED_SCANS = 50
 UPLOAD_EXTRA = 100_000  # an upload is a little larger than the file inside it
+TABLE_LOCK = 1  # any number, as long as every server uses the same one
 TOO_LARGE = "The file is larger than 10MB."
 
 
@@ -98,6 +99,14 @@ def read_upload() -> bytes:
     return raw
 
 
+def prepare(engine: Engine) -> None:
+    """Create the table if it is missing. The lock makes servers that start together do it one after the other."""
+    with engine.begin() as connection:
+        if engine.dialect.name == "postgresql":
+            connection.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": TABLE_LOCK})
+        Base.metadata.create_all(connection)
+
+
 def was_flagged(engine, address: str, file_hash: str) -> bool:
     """Check whether a different email from this address was found to be likely phishing."""
     query = select(Scan.id).where(Scan.sender_address == address, Scan.score >= PHISHING_SCORE,
@@ -117,13 +126,25 @@ def save_scan(engine, result: dict, file_hash: str) -> dict:
         return scan.details()
 
 
-def create_app(database_url: str | None = None, network: bool = True, login: Login | None = None) -> Flask:
+def create_app(database: str | Engine | None = None, network: bool = True, login: Login | None = None) -> Flask:
     """Build the web server. The history is in SQLite unless DATABASE_URL names another database."""
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE + UPLOAD_EXTRA
-    engine = create_engine(database_url or os.environ.get("DATABASE_URL") or "sqlite:///scans.db")
-    app.extensions["database"] = engine
-    Base.metadata.create_all(engine)
+    if not isinstance(database, Engine):
+        database = create_engine(database or os.environ.get("DATABASE_URL") or "sqlite:///scans.db")
+    app.extensions["database"] = database
+    is_ready = False
+
+    def history() -> Engine:
+        """Return the database, with its table. A database server may be down now and work later, so this can be late."""
+        nonlocal is_ready
+        if not is_ready:
+            prepare(database)
+            is_ready = True
+        return database
+
+    if database.dialect.name == "sqlite":  # a file is always there
+        history()
     app.before_request(lambda: check_login(login))
 
     @app.get("/")
@@ -137,20 +158,20 @@ def create_app(database_url: str | None = None, network: bool = True, login: Log
         raw = read_upload()
         file_hash = hashlib.sha256(raw).hexdigest()
         # Each database call opens and closes its own session, so none is held while the detector uses the network.
-        result = analyze(raw, network=network, flagged_before=lambda address: was_flagged(engine, address, file_hash))
-        return save_scan(engine, result.to_dict(), file_hash)
+        result = analyze(raw, network=network, flagged_before=lambda address: was_flagged(history(), address, file_hash))
+        return save_scan(history(), result.to_dict(), file_hash)
 
     @app.get("/api/scans")
     def scans():
         """List the newest scans."""
-        with Session(engine) as session:
+        with Session(history()) as session:
             return jsonify([scan.summary() for scan in
                             session.scalars(select(Scan).order_by(Scan.id.desc()).limit(LISTED_SCANS))])
 
     @app.get("/api/scans/<int(max=2147483647):scan_id>")  # the largest id that a database can hold
     def one_scan(scan_id):
         """Return one earlier scan."""
-        with Session(engine) as session:
+        with Session(history()) as session:
             scan = session.get(Scan, scan_id)
             return scan.details() if scan else abort(404, "This scan does not exist.")
 
@@ -162,7 +183,7 @@ def create_app(database_url: str | None = None, network: bool = True, login: Log
     @app.get("/health/database")
     def database_health():
         """Tell whether the history works."""
-        with Session(engine) as session:
+        with Session(history()) as session:
             session.execute(select(Scan.id).limit(1))
         return {"status": "ok"}
 
