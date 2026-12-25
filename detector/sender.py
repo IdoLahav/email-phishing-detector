@@ -134,10 +134,10 @@ def check_sender(email: Email) -> list[Signal]:
         signals.append(Signal("sender_dmarc_fail", "sender",
                               f"The receiving mail server could not confirm that the email came from "
                               f"{readable(domain) or 'its sender'} (DMARC failed)."))
-    recipients = email.recipients.lower().split(", ")
+    list_addresses = email.mailing_list.lower().split(", ")
     for address in email.reply_to.split(", "):
         reply_domain = address_domain(address)
-        if address.lower() in recipients:  # a mailing list: replies go back to the list
+        if address.lower() in list_addresses:  # replies go back to the list
             continue
         if reply_domain and reply_domain != domain:
             signals.append(Signal("sender_reply_to_differs", "sender",

@@ -13,7 +13,7 @@ from detector.scoring import PHISHING_SCORE, SUSPICIOUS_SCORE
 
 # An mbox file holds many emails. Each one starts after an empty line, with a line such as
 # "From a@x.com Thu Jan  2 10:00:00 2025".
-MBOX_START = re.compile(rb"(?:\A|(?<=\n\n)|(?<=\n\r\n))From [^\r\n]*\d{4}[^\r\n]*\r?\n")
+MBOX_START = re.compile(rb"(?:\A|(?<=\n\n)|(?<=\n\r\n))From (?=[^\r\n]*\d{4})[^\r\n]*\r?\n")
 
 
 def load_emails(path: Path) -> Iterator[bytes]:

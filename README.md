@@ -74,6 +74,8 @@ text, and no more points for ordinary mailing lists.
   mailing lists, so false alarms on modern newsletters and account notices are probably more common than 2%.
 - All the phishing was sent to one person. A quarter of it shows that person's own domain in the sender's name. Without
   that one sign, the improvement half would have reached 70% instead of 78%.
+- A review after the final measurement led to small fixes, mainly against tricks with hidden text. The final half was not
+  measured again. On the improvement half they changed each result by less than half a point.
 - Similar emails from one campaign can fall in both halves, which makes the result look a little better.
 - The internet check was off, and there was no Hebrew collection to measure.
 
@@ -105,6 +107,10 @@ These are real malicious emails. Do not open their links or attachments.
 ## Limits
 
 - Wording that avoids the known phrases, or is in a language other than English and Hebrew, is found only by other signs.
+- Real password-reset, sign-in and expiry notices are often marked "worth checking", because they are worded like attacks.
+- A sender's name that contains a site, such as "Wix.com", is marked when the company writes from another domain.
+- Text hidden through a `<style>` block is not recognized as hidden, only text hidden by its own tag.
+- An attacker can add the headers of a mailing list, so that a reply address on another domain gives no points.
 - QR codes, text inside images, and links inside PDF files are not read.
 - An attack sent from a real account that was broken into, or through a real service such as PayPal, shows few signs.
 - The page has no login. Run it only on your own computer until one is added.

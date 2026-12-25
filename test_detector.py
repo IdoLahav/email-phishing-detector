@@ -1507,9 +1507,11 @@ def test_sender_name_without_another_site(name, address):
 
 @pytest.mark.parametrize("header", ["To", "Cc"])
 def test_replies_to_the_mailing_list_are_fine(header):
-    raw = f"From: a@x.com\r\n{header}: Dana <d@z.com>, The list <List@y.org>\r\nReply-To: list@y.org\r\n\r\nhi".encode()
+    raw = f"From: a@x.com\r\n{header}: Dana <d@z.com>, The list <List@y.org>\r\nReply-To: list@y.org\r\nList-Id: <list.y.org>\r\n\r\nhi".encode()
     assert check_sender(parse_email(raw)) == []
-    assert [s.id for s in check_sender(parse_email(raw.replace(b"list@y.org", b"evil@y.org")))] == ["sender_reply_to_differs"]
+    # Without the mark of a mailing list, or with another address, the reply goes to a stranger.
+    for changed in (raw.replace(b"List-Id", b"X-Id"), raw.replace(b"list@y.org", b"evil@y.org")):
+        assert [signal.id for signal in check_sender(parse_email(changed))] == ["sender_reply_to_differs"]
 
 
 @pytest.mark.parametrize("text", [
@@ -1598,3 +1600,40 @@ def test_long_greeting_is_checked_quickly():
     start = time.perf_counter()
     analyze(e, network=False)
     assert time.perf_counter() - start < 5
+
+
+HIDDEN = '<span style="display:none">zq</span>'
+
+
+def test_one_split_word_is_still_read():
+    e = parse_email(make_email("a@x.com", html=f"<p>Urgent: please con{HIDDEN}firm your password</p>"))
+    assert [signal.id for signal in check_wording(e)] == ["wording_request_with_pressure"]
+
+
+@pytest.mark.parametrize("before", [
+    '<wbr style="display:none">', '<table><col style="display:none"></table>', '<div><p style="display:none">x</div>',
+    '<div><span style="display:none">x</div>', '<p style="display:none">x<p>', '<li style="display:none">x<li>',
+    '<b hidden>x</b></b></i>',
+])
+def test_one_hidden_tag_does_not_hide_the_rest(before):
+    e = parse_email(make_email("a@x.com", html=before + hidden("display:none")))
+    assert {"wording_hidden_text", "wording_request_with_pressure"} <= {signal.id for signal in check_wording(e)}
+
+
+def test_hidden_text_inside_a_link():
+    e = parse_email(make_email("a@x.com", html=f'<a href="https://evil.example/">pay{HIDDEN.replace("zq", "zq ")}pal.com</a>'))
+    assert [signal.id for signal in check_links(e)] == ["link_text_mismatch"]
+
+
+def test_many_open_tags_are_read_quickly():
+    e = make_email("a@x.com", html="<b style='display:none'>" * 100_000 + "x" + "</i>" * 100_000 + "<p>" * 50_000)
+    start = time.perf_counter()
+    analyze(e, network=False)
+    assert time.perf_counter() - start < 5
+
+
+def test_long_mbox_line_is_read_quickly(tmp_path):
+    (tmp_path / "a").write_bytes(b"From " + b"1" * 1_000_000)
+    start = time.perf_counter()
+    list(load_emails(tmp_path))
+    assert time.perf_counter() - start < 2
