@@ -52,6 +52,7 @@ class Signal:
         return POINTS[self.id]
 
 
+SUSPICIOUS_SCORE = 30  # from this score on, the email is worth checking
 PHISHING_SCORE = 60  # from this score on, the email is likely phishing
 # Signs that someone pretends to be another sender.
 IMPERSONATION = {"sender_impersonation", "sender_mixed_letters", "sender_name_has_other_address", "sender_dmarc_fail"}
@@ -80,7 +81,7 @@ def verdict_for(score: int) -> str:
     """Return the conclusion for a score."""
     if score >= PHISHING_SCORE:
         return "Likely phishing"
-    return "Suspicious, worth checking" if score >= 30 else "No significant suspicion found"
+    return "Suspicious, worth checking" if score >= SUSPICIOUS_SCORE else "No significant suspicion found"
 
 
 def name_attack(signals: list[Signal]) -> str | None:
@@ -101,6 +102,6 @@ def advice_for(score: int, attack: str | None) -> str:
     """Return what the reader should do."""
     if attack:
         return ADVICE[attack]
-    if score >= 30:
+    if score >= SUSPICIOUS_SCORE:
         return "Verify with the sender through a channel you already trust."
     return "No action needed, but stay alert."

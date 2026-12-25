@@ -25,6 +25,8 @@ from detector.parsing import parse_email
 from detector.scoring import Signal, score_signals, verdict_for
 from detector.sender import check_sender, domain_age_days
 from detector.wording import check_wording
+from evaluate import evaluate, in_test_half, load_emails
+from evaluate import main as evaluate_main
 
 
 def make_email(sender, subject="Hello", body="", html=None, reply_to=None, auth=None, attachments=()):
@@ -1411,3 +1413,74 @@ def test_page_is_shown_and_treats_email_text_as_plain_text(client):
 def test_page_has_a_color_for_every_suspicious_verdict(client):
     with client.get("/") as response:
         assert verdict_for(60) in response.text and verdict_for(30) in response.text
+
+
+def read_sample(name):
+    """Return the bytes of a sample email."""
+    return (names.DATA_DIR.parent / "samples" / f"{name}.eml").read_bytes()
+
+
+def test_evaluate_counts_what_was_caught():
+    result = evaluate([read_sample("hebrew_bank"), read_sample("payment_fraud")],
+                      [read_sample("newsletter"), read_sample("receipt")])
+    assert result["phishing"] == {"emails": 2, "unreadable": 0, "at_30": 1.0, "at_60": 1.0}
+    assert result["legit"] == {"emails": 2, "unreadable": 0, "at_30": 0.0, "at_60": 0.0}
+    assert result["missed"] == {} and result["false_alarms"] == {}
+
+
+def test_evaluate_counts_the_signs_in_the_mistakes():
+    weak = make_email("Dana Levi <a@x.com>")
+    result = evaluate([weak, weak, read_sample("receipt")], [read_sample("hebrew_bank")])
+    assert result["missed"] == {"sender_name_not_in_address": 2}
+    assert result["false_alarms"]["sender_impersonation"] == 1
+
+
+def test_evaluate_continues_after_an_unreadable_file():
+    result = evaluate([b"", read_sample("hebrew_bank")], [])
+    assert result["phishing"] == {"emails": 1, "unreadable": 1, "at_30": 1.0, "at_60": 1.0}
+    assert result["legit"] == {"emails": 0, "unreadable": 0, "at_30": 0.0, "at_60": 0.0}
+
+
+def test_evaluate_never_uses_the_network(monkeypatch):
+    monkeypatch.setattr(sender, "domain_age_days", lambda domain: pytest.fail("used the network"))
+    evaluate([make_email("a@x.com")], [])
+
+
+def test_emails_are_split_into_two_stable_halves():
+    emails = [make_email("a@x.com", subject=str(i)) for i in range(400)]
+    halves = [in_test_half(raw) for raw in emails]
+    assert halves == [in_test_half(raw) for raw in emails]
+    assert 140 < sum(halves) < 260
+
+
+@pytest.mark.parametrize("line_end", [b"\n", b"\r\n"])
+def test_mbox_file_is_split_into_emails(tmp_path, line_end):
+    first = [b"From a@x.com Thu Jan  2 10:00:00 2025", b"From: a@x.com", b"", b"One", b"", b"From here on, text.", b""]
+    second = [b"From b@y.com Fri Jan  3 10:00:00 2025", b"From: b@y.com", b"", b"Two", b""]
+    (tmp_path / "all.mbox").write_bytes(line_end.join(first + second))
+    emails = list(load_emails(tmp_path / "all.mbox"))
+    assert [parse_email(raw).sender_address for raw in emails] == ["a@x.com", "b@y.com"]
+    assert b"From here on" in emails[0] and b"Two" not in emails[0]
+
+
+def test_folder_can_hold_single_emails_and_mbox_files(tmp_path):
+    (tmp_path / "inner").mkdir()
+    (tmp_path / "1.eml").write_bytes(b"From: a@x.com\n\nhi")
+    (tmp_path / "inner" / "2").write_bytes(b"From b@y.com Fri Jan  3 10:00:00 2025\nFrom: b@y.com\n\nhi")
+    assert [parse_email(raw).sender_address for raw in load_emails(tmp_path)] == ["a@x.com", "b@y.com"]
+
+
+def test_evaluate_command_uses_only_the_chosen_half(tmp_path, capsys):
+    emails = [make_email("a@x.com", subject=str(i)) for i in range(20)]
+    for i, raw in enumerate(emails):
+        (tmp_path / f"{i}.eml").write_bytes(raw)
+    in_test = sum(in_test_half(raw) for raw in emails)
+    for half, count in (("test", in_test), ("tune", 20 - in_test)):
+        assert evaluate_main(["--phishing", str(tmp_path), "--legit", str(tmp_path), "--half", half]) == 0
+        assert f"Phishing: {count} emails" in capsys.readouterr().out
+
+
+def test_evaluate_command_refuses_a_missing_path(tmp_path):
+    with pytest.raises(SystemExit) as stop:
+        evaluate_main(["--phishing", str(tmp_path / "none"), "--legit", str(tmp_path), "--half", "tune"])
+    assert stop.value.code == 2
