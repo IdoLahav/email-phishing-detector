@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from urllib.parse import SplitResult, unquote, urlsplit
 
 from detector.headers import (InvalidEmail, PlainHeaders, SafeMessage, clean_spaces, decode_bytes, decode_words,
-                              read_reply_to, read_sender, remove_invisible)
+                              read_addresses, read_sender, remove_invisible)
 from detector.names import is_ip_address
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -18,6 +18,11 @@ URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECAS
 # No working host name is this long, and Python gets very slow on a long one.
 MAX_HOST_LENGTH = 1000
 CONTROL_CHARACTERS = "".join(map(chr, range(33)))  # browsers ignore these around a URL
+# Styles that make text invisible: "font-size: 0px" does, "font-size: 0.9em" does not.
+HIDING_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|(?:font-size|opacity)\s*:\s*0(?![.0]*[1-9])",
+                          re.IGNORECASE)
+TAGS_WITHOUT_END = {"br", "hr", "img", "input", "link", "meta"}
+MIN_SPLIT_WORDS = 3  # fewer than this can be an accident
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
 
 
@@ -50,6 +55,8 @@ class Email:
     links: list[Link]
     attachments: list[Attachment]
     auth_results: str
+    recipients: str = ""
+    has_split_words: bool = False  # hidden text is planted in the middle of words
 
 
 class HtmlReader(HTMLParser):
@@ -63,9 +70,21 @@ class HtmlReader(HTMLParser):
         self.anchors = []  # one [href, text pieces] pair for every <a> tag
         self.inside_link = False
         self.inside_code = False
+        self.shown_pieces = [""]  # the text without the hidden parts
+        self.hidden_tag, self.hidden_depth = "", 0  # the tag that hides the text now, and how many are open
+        self.hidden_letters = False  # hidden text was found since the last shown text
+        self.split_words = 0
+
+    def notice_hiding(self, tag, attrs):
+        """Remember when hidden text starts."""
+        if self.hidden_depth:
+            self.hidden_depth += tag == self.hidden_tag
+        elif tag not in TAGS_WITHOUT_END and HIDING_STYLE.search(dict(attrs).get("style") or ""):
+            self.hidden_tag, self.hidden_depth = tag, 1
 
     def handle_starttag(self, tag, attrs):
         """Remember links, hidden code and line breaks."""
+        self.notice_hiding(tag, attrs)
         if tag in ("script", "style"):
             self.inside_code = True
         elif tag == "a":
@@ -76,7 +95,9 @@ class HtmlReader(HTMLParser):
             self.handle_data(" ")
 
     def handle_endtag(self, tag):
-        """Notice where links and hidden code end."""
+        """Notice where links, hidden code and hidden text end."""
+        if self.hidden_depth and tag == self.hidden_tag:
+            self.hidden_depth -= 1
         if tag in ("script", "style"):
             self.inside_code = False
         elif tag == "a":
@@ -89,10 +110,22 @@ class HtmlReader(HTMLParser):
         if self.inside_code:
             return
         self.text_pieces.append(data)
+        self.notice_split_word(data)
         if self.inside_link:
             self.anchors[-1][1].append(data)
         else:
             self.text_outside_links.append(data)
+
+
+    def notice_split_word(self, data):
+        """Collect the shown text, and count words with hidden text in their middle."""
+        if self.hidden_depth:
+            self.hidden_letters = self.hidden_letters or not data.isspace()
+        elif data:
+            if self.hidden_letters and self.shown_pieces[-1][-1:].isalnum() and data[0].isalnum():
+                self.split_words += 1
+            self.shown_pieces.append(data)
+            self.hidden_letters = False
 
 
 def split_url(url: str) -> SplitResult | None:
@@ -149,8 +182,8 @@ def links_in_text(text: str) -> list[Link]:
     return [link for link in map(make_link, urls) if link]
 
 
-def read_html(html: str) -> tuple[str, list[Link]]:
-    """Return the visible text and the links of an HTML page."""
+def read_html(html: str) -> tuple[str, list[Link], bool]:
+    """Return the text and the links of an HTML page, and whether hidden text splits its words."""
     reader = HtmlReader()
     # "<![" can crash HTMLParser. With a space it is read as a comment, like a browser does.
     reader.feed(html.replace("<![", "<! ["))
@@ -158,7 +191,11 @@ def read_html(html: str) -> tuple[str, list[Link]]:
     links = [make_link(href.strip(), clean_spaces("".join(pieces))) for href, pieces in reader.anchors]
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
-    return clean_spaces("".join(reader.text_pieces)), links
+    text = clean_spaces("".join(reader.text_pieces))
+    has_split_words = reader.split_words >= MIN_SPLIT_WORDS
+    if has_split_words:  # the full text stays too, so that marking text as hidden cannot keep it from the checks
+        text += "\n" + clean_spaces("".join(reader.shown_pieces))
+    return text, links, has_split_words
 
 
 def decode_part(part) -> str:
@@ -185,9 +222,9 @@ def make_attachment(part) -> Attachment:
     return Attachment(first, part.get_content_type(), part.get_payload(decode=True) or b"", others)
 
 
-def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
-    """Collect text, links and attachments from all parts, including forwarded emails."""
-    texts, links, attachments = [], [], []
+def read_parts(message) -> tuple[str, list[Link], list[Attachment], bool]:
+    """Collect text, links and attachments from all parts, and whether hidden text splits words."""
+    texts, links, attachments, has_split_words = [], [], [], False
     for part in message.walk():
         if part.is_multipart():  # a container: walk() visits what is inside it
             if is_file(part):  # such as a forwarded email, which has a name of its own
@@ -200,12 +237,13 @@ def read_parts(message) -> tuple[str, list[Link], list[Attachment]]:
             continue
         content = decode_part(part)
         if part.get_content_type() == "text/html":
-            text, found = read_html(content)
+            text, found, is_split = read_html(content)
+            has_split_words = has_split_words or is_split
         else:
             text, found = content, links_in_text(content)
         texts.append(text)
         links += found
-    return "\n".join(texts), links, attachments
+    return "\n".join(texts), links, attachments, has_split_words
 
 
 def body_only_email(raw: bytes) -> Email:
@@ -227,7 +265,7 @@ def parse_email(raw: bytes) -> Email:
         message = email.message_from_bytes(raw, policy=PlainHeaders(message_factory=SafeMessage))
         if "From" not in message:
             return body_only_email(raw)
-        text, links, attachments = read_parts(message)
+        text, links, attachments, has_split_words = read_parts(message)
     except RecursionError:
         raise InvalidEmail("The email has too many messages nested inside each other.")
     sender_name, sender_address = read_sender(message.get("From", ""))
@@ -235,10 +273,12 @@ def parse_email(raw: bytes) -> Email:
         has_headers=True,
         sender_name=sender_name,
         sender_address=sender_address,
-        reply_to=read_reply_to(message.get("Reply-To", "")),
+        reply_to=read_addresses(message.get("Reply-To", "")),
         subject=decode_words(message.get("Subject", "")),
         text=text,
         links=links,
         attachments=attachments,
         auth_results=message.get("Authentication-Results", ""),
+        recipients=", ".join(read_addresses(message.get(header, "")) for header in ("To", "Cc")),
+        has_split_words=has_split_words,
     )

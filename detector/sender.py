@@ -8,7 +8,7 @@ from http.client import HTTPException
 from urllib.request import urlopen
 
 from detector.headers import remove_invisible
-from detector.names import (LONGEST_ORG_NAME, ORG_DOMAINS, ORG_NAMES_IN_TEXT, find_impersonated_org,
+from detector.names import (LONGEST_ORG_NAME, ORG_DOMAINS, ORG_NAMES_IN_TEXT, extract_domain, find_impersonated_org,
                             has_mixed_letters, is_ip_address, readable, registered_domain, skeleton)
 from detector.parsing import Email, normalize_host
 from detector.scoring import Signal
@@ -21,6 +21,7 @@ FREE_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.
 GENERIC_WORDS = {"support", "team", "service", "info", "customer", "account", "security", "noreply"}
 MAX_NAME_WORDS = 50  # no real name is longer, and comparing thousands of words is slow
 EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
+SITE_NAME = re.compile(r"(?<![a-z0-9.-])[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+", re.IGNORECASE)
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 
@@ -68,14 +69,25 @@ def name_words(name: str) -> list[str]:
     return words[:MAX_NAME_WORDS]
 
 
+def sites_in_name(name: str) -> list[str]:
+    """Return the domains that a display name shows, as "a@site.com" or as "site.com"."""
+    name = clean_name(name)
+    sites = [match.group(1) for match in EMAIL_ADDRESS.finditer(name)]
+    for site in SITE_NAME.findall(EMAIL_ADDRESS.sub(" ", name))[:MAX_NAME_WORDS]:
+        parts = extract_domain(site.lower())
+        is_person = len(parts.suffix) == 2 and site.istitle()  # such as "Wei.Li"
+        if len(parts.domain) >= 3 and parts.suffix and not is_person:
+            sites.append(site)
+    return [registered_domain(site) for site in sites]
+
+
 def other_address_signals(name: str, domain: str) -> list[Signal]:
-    """Find an address in the sender's name that is not at the sender's own domain."""
-    for match in EMAIL_ADDRESS.finditer(clean_name(name)):
-        other = registered_domain(match.group(1))
-        if other != domain:
+    """Find an address or a site in the sender's name that is not at the sender's own domain."""
+    for other in sites_in_name(name):
+        if other != domain and not (domain in ORG_DOMAINS and ORG_DOMAINS[domain] == ORG_DOMAINS.get(other)):
             org = None if other in FREE_MAIL else ORG_DOMAINS.get(other)
             return [Signal("sender_name_has_other_address", "sender",
-                           f"The sender's name shows an address at {readable(other)}, "
+                           f"The sender's name shows {readable(other)}, "
                            f"but the email comes from {readable(domain) or 'no address'}.", f"org:{org}" if org else "")]
     return []
 
@@ -122,8 +134,11 @@ def check_sender(email: Email) -> list[Signal]:
         signals.append(Signal("sender_dmarc_fail", "sender",
                               f"The receiving mail server could not confirm that the email came from "
                               f"{readable(domain) or 'its sender'} (DMARC failed)."))
+    recipients = email.recipients.lower().split(", ")
     for address in email.reply_to.split(", "):
         reply_domain = address_domain(address)
+        if address.lower() in recipients:  # a mailing list: replies go back to the list
+            continue
         if reply_domain and reply_domain != domain:
             signals.append(Signal("sender_reply_to_differs", "sender",
                                   f"Replies go to {readable(reply_domain)}, not to {readable(domain) or 'the sender'}."))

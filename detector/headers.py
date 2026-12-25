@@ -221,7 +221,7 @@ def read_sender(header: str) -> tuple[str, str]:
     return decode_words(name), decode_words(address)
 
 
-def read_reply_to(header: str) -> str:
-    """Return all addresses of a Reply-To header, separated by commas."""
+def read_addresses(header: str) -> str:
+    """Return all addresses of a header such as Reply-To, separated by commas."""
     found = find_addresses(cover(header, [place for place in find_quoted(header) if place[1]])) or find_addresses(header)
     return ", ".join(header[match.start():match.end()] for match in found)

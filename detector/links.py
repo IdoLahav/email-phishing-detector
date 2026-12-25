@@ -8,6 +8,12 @@ from detector.scoring import Signal
 
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "rebrand.ly",
               "cutt.ly", "rb.gy", "t.ly", "shorturl.at", "tiny.cc", "lnkd.in"}
+# Anyone can put up a page here within minutes and without paying. A real company uses its own site.
+FREE_HOSTING = {"000webhostapp.com", "backblazeb2.com", "blogspot.com", "cloudflare-ipfs.com", "dweb.link",
+                "firebaseapp.com", "github.io", "glitch.me", "herokuapp.com", "ipfs.io", "netlify.app",
+                "ngrok-free.app", "ngrok.io", "pages.dev", "r2.dev", "replit.app", "surge.sh", "trycloudflare.com",
+                "vercel.app", "w3s.link", "web.app", "webflow.io", "weebly.com", "weeblysite.com", "wixsite.com",
+                "workers.dev"}
 # Newsletter services rewrite every link so that they can count clicks.
 TRACKING_SERVICES = {"list-manage.com", "sendgrid.net", "mandrillapp.com", "hubspotlinks.com",
                      "klclick.com", "rs6.net"}
@@ -79,6 +85,8 @@ def link_signals(link: Link) -> list[Signal]:
         add("link_unusual_tld", f"A link goes to {shown}, which has an unusual ending.")
     if "@" in parts.netloc:
         add("link_at_sign", f'A link uses "@" to hide that it really goes to {shown}.')
+    if domain in FREE_HOSTING:
+        add("link_free_hosting", f"A link goes to {shown}, where anyone can put up a page for free.")
     if domain in SHORTENERS:
         add("link_shortener", f"A link uses the shortener {shown}, which hides where it leads.")
     if parts.scheme == "http" and not signals:  # not worth adding to a stronger sign

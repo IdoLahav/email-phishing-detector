@@ -838,7 +838,7 @@ def wording(text, subject="Hello"):
     ("Please confirm your password", ("wording_request", {"credentials"})),
     ("הזן סיסמה", ("wording_request", {"credentials"})),
     ("נא לעדכן את פרטי כרטיס האשראי שלך", ("wording_request", {"credentials"})),
-    ("Your password has expired, please update it", ("wording_request", {"credentials"})),
+    ("Your password has expired, please update it", ("wording_request_with_pressure", {"credentials"})),
     ("Kindly wire the agreed funds", ("wording_request", {"money"})),
     ("Download the attached file", ("wording_request", {"open_file"})),
     ("Final notice: act within 24 hours", ("wording_pressure", set())),
@@ -1484,3 +1484,117 @@ def test_evaluate_command_refuses_a_missing_path(tmp_path):
     with pytest.raises(SystemExit) as stop:
         evaluate_main(["--phishing", str(tmp_path / "none"), "--legit", str(tmp_path), "--half", "tune"])
     assert stop.value.code == 2
+
+
+def sender_name_ids(name, address="x@other.com"):
+    """Return the ids of the signs of an email with this sender."""
+    return {signal.id for signal in check_sender(parse_email(make_email(f'"{name}" <{address}>')))}
+
+
+@pytest.mark.parametrize("name", ["Support example.org", "Example.Org", "IT desk | mail.example.co.uk", "example.org_Account"])
+def test_sender_name_that_shows_another_site(name):
+    assert "sender_name_has_other_address" in sender_name_ids(name)
+
+
+@pytest.mark.parametrize("name, address", [
+    ("Example.org", "news@mail.example.org"),  # its own site
+    ("Amazon.com", "a@amazon.co.uk"),  # another site of the same organization
+    ("Wei.Li", "a@x.com"), ("J. Smith", "a@x.com"), ("Levi v1.2", "a@x.com"),
+])
+def test_sender_name_without_another_site(name, address):
+    assert "sender_name_has_other_address" not in sender_name_ids(name, address)
+
+
+@pytest.mark.parametrize("header", ["To", "Cc"])
+def test_replies_to_the_mailing_list_are_fine(header):
+    raw = f"From: a@x.com\r\n{header}: Dana <d@z.com>, The list <List@y.org>\r\nReply-To: list@y.org\r\n\r\nhi".encode()
+    assert check_sender(parse_email(raw)) == []
+    assert [s.id for s in check_sender(parse_email(raw.replace(b"list@y.org", b"evil@y.org")))] == ["sender_reply_to_differs"]
+
+
+@pytest.mark.parametrize("text", [
+    "Action required: verify your mailbox", "Your password expires today. Keep the same password",
+    "Your messages are on hold. Confirm your email address", "Final reminder: update your payment details",
+    "Your access has been restricted. Restore your membership",
+    "פג תוקף הסיסמה. יש לאמת את תיבת הדואר", "התשלום נדחה. נא לעדכן אמצעי תשלום",
+])
+def test_mailbox_and_payment_alarms(text):
+    signals = check_wording(parse_email(make_email("a@x.com", body=text)))
+    assert [signal.id for signal in signals] == ["wording_request_with_pressure"]
+
+
+@pytest.mark.parametrize("text", [
+    "I will send you an email about the update", "The meeting is on hold until Sunday",
+    "This feature needs no action from you", "We moved the release to Monday",
+])
+def test_ordinary_text_is_not_a_request_with_pressure(text):
+    signals = check_wording(parse_email(make_email("a@x.com", body=text)))
+    assert "wording_request_with_pressure" not in {signal.id for signal in signals}
+
+
+def hidden(style, tag="span"):
+    """Return HTML in which hidden text splits the words of a phishing request."""
+    piece = f'<{tag} style="{style}">zq</{tag}>'
+    return "<p>" + " ".join(word[:2] + piece + word[2:] for word in "urgent please confirm your password".split()) + "</p>"
+
+
+@pytest.mark.parametrize("style", ["display:none", "font-size: 0px; color:red", "FONT-SIZE:0", "visibility: hidden",
+                                   "opacity:0", "font-size:0.0em"])
+def test_text_hidden_inside_words(style):
+    signals = check_wording(parse_email(make_email("a@x.com", html=hidden(style))))
+    assert {signal.id for signal in signals} == {"wording_hidden_text", "wording_request_with_pressure"}
+
+
+@pytest.mark.parametrize("html", [
+    hidden("font-size:0.9em"), hidden("opacity:0.5"), hidden("color:red"),
+    '<div style="display:none">Preview text</div><p>Hello</p>' * 10,  # an ordinary newsletter
+    '<table><tr><td style="font-size:0">a<b>b</b>c</td></tr></table>' * 10,
+])
+def test_ordinary_styles_are_not_hidden_words(html):
+    signals = check_wording(parse_email(make_email("a@x.com", html=html)))
+    assert "wording_hidden_text" not in {signal.id for signal in signals}
+
+
+def test_unclosed_hidden_text_does_not_hide_the_email():
+    html = '<p style="display:none">x' + '<p>Urgent: confirm your password. <a href="http://192.0.2.1/">Go</a>'
+    r = analyze(make_email("a@x.com", html=html), network=False)
+    assert {"wording_request_with_pressure", "link_ip"} <= {signal.id for signal in r.signals}
+
+
+def test_many_hidden_pieces_are_read_quickly():
+    e = make_email("a@x.com", html=("a<b style='display:none'>x</b>" * 60_000) + "<i style='font-size:0" + "0" * 100_000 + "'>")
+    start = time.perf_counter()
+    analyze(e, network=False)
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("url, is_free", [
+    ("https://login-page.web.app/x", True), ("https://ipfs.io/ipfs/abc", True), ("https://pub-12.r2.dev/a.html", True),
+    ("https://example.com/web.app", False),
+])
+def test_link_to_free_hosting(url, is_free):
+    signals = check_links(parse_email(make_email("a@x.com", body=url)))
+    assert ("link_free_hosting" in {signal.id for signal in signals}) == is_free
+
+
+@pytest.mark.parametrize("name", ["OneDrive", "Share Point", "WeTransfer", "American Express", "Wells Fargo"])
+def test_more_known_organizations(name):
+    assert "sender_impersonation" in sender_name_ids(name)
+
+
+@pytest.mark.parametrize("text, found", [
+    ("Dear Customer, hello", True), ("Dear valued customer", True), ("Hi dana@x.com, hello", True),
+    ("Hello user", True), ("לקוח יקר, שלום", True),
+    ("Dear Dana, hello", False), ("Hi, write to dana@x.com", False), ("Our customer service is open", False),
+    ("Dear customers of the past", False),
+])
+def test_greeting_without_a_name(text, found):
+    signals = check_wording(parse_email(make_email("a@x.com", body=text)))
+    assert ("wording_no_name" in {signal.id for signal in signals}) == found
+
+
+def test_long_greeting_is_checked_quickly():
+    e = make_email("a@x.com", body="dear " * 200_000 + "hi " + "a" * 200_000 + " hi" + " " * 200_000)
+    start = time.perf_counter()
+    analyze(e, network=False)
+    assert time.perf_counter() - start < 5

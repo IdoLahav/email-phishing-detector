@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-from detector.headers import remove_invisible
+from detector.headers import clean_spaces, remove_invisible
 from detector.names import skeleton
 from detector.parsing import URL_PATTERN, Email
 from detector.scoring import Signal
@@ -22,6 +22,14 @@ REQUESTS = [
      "social security, verification code, security code, סיסמה, סיסמא, סיסמת, סיסמתך, סיסמתכם, סיסמאות, חשבון, חשבונך, "
      "חשבונכם, פרטיך, פרטייך, פרטיכם, פרטים שלך, פרטים שלכם, פרטים אישיים, פרטי אשראי, כרטיס אשראי, תעודת זהות, "
      "קוד אימות"),
+    ("credentials",  # not with "send" or "provide", because "send an email" is ordinary
+     "confirm, verify, validate, revalidate, authenticate, update, upgrade, restore, reactivate, renew, unlock, keep, "
+     "recover, secure, release, retrieve, אמת את, אמתי, אמתו, לאמת, אימות, עדכן, עדכני, עדכנו, לעדכן, עדכון, "
+     "אשר את, אשרי, אשרו, לאשר, לחדש, לשחרר, לשחזר",
+     "email, e mail, mailbox, webmail, email address, access, membership, subscription, storage, "
+     "same password, current password, payment detail, payment method, payment information, billing information, "
+     "pending message, held message, wallet, תיבת דואר, תיבת הדואר, כתובת המייל, אמצעי תשלום, אמצעי התשלום, "
+     "פרטי תשלום, פרטי התשלום, מנוי, ארנק"),
     ("money",
      "send, transfer, wire, pay, buy, purchase, העבר את, העבירי, העבירו, להעביר, שלם את, שלמי, שלמו, לשלם, "
      "קנה, קני, קנו, לקנות, לרכוש, שלח, שלחי, שלחו, לשלוח",
@@ -41,8 +49,16 @@ PRESSURE = (
     "will be terminated, will be cancelled, will be canceled, will be locked, will be deleted, has been locked, "
     "has been limited, legal action, lose access, unusual activity, suspicious activity, don't tell, do not tell, "
     "don't mention, do not discuss, keep this confidential, keep it confidential, keep this secret, between us, "
+    "action required, action needed, attention required, immediate attention, immediate action, final reminder, "
+    "last reminder, expires today, expire soon, expires soon, expires in #, has expired, have expired, is expired, "
+    "due to expire, set to expire, about to expire, on hold, been suspended, been restricted, been blocked, "
+    "been disabled, be disabled, be deactivated, been deactivated, deactivation, signed out, logged out, "
+    "storage is full, mailbox is full, avoid losing, payment failed, payment was declined, been declined, "
+    "unusual sign in, could not be delivered, undelivered, failure to, "
     "you won, you have won, you've won, lottery, claim your, דחוף, דחופה, בדחיפות, מיידי, מיידית, תוך # שעות, "
     "תוך שעה, תוך שעתיים, תוך יממה, התראה אחרונה, הודעה אחרונה, אזהרה אחרונה, ייחסם, תיחסם, ייחסמו, נחסם, "
+    "פג תוקף, פג תוקפה, פג תוקפו, יפוג, תפוג, עומד לפוג, עומדת לפוג, הוגבל, הוגבלה, הושבת, הושבתה, "
+    "נדרשת פעולה, תזכורת אחרונה, התשלום נכשל, התשלום נדחה, "
     "נחסמה, יבוטל, תבוטל, יושעה, הושעה, ייסגר, יינעל, ננעל, פעילות חשודה, פעילות חריגה, צעדים משפטיים, אל תספר, "
     "אל תספרי, אל תספרו, לא לספר, סודיות, יישאר בינינו, זכית, זכיתם"
 )
@@ -51,6 +67,9 @@ HARMLESS_AFTER = {
     "action": "never ask you, not ask you, won't ask you, never request, לא נבקש, לא תתבקש, לא תתבקשו",
     "pressure": "if you notice, if you see any, if you suspect, אם תזהה, אם תזהו, אם תבחין, אם תבחינו",
 }
+# A greeting such as "Dear customer" or "Hi dana@example.com". Real companies usually know the reader's name.
+NO_NAME = re.compile(r"\b(?:dear|hi|hello|attention) (?:valued |esteemed )?(?:(?:customer|user|client|member|subscriber|"
+                     r"account holder)\b|[\w.+-]{1,64}@\w)|\b(?:לקוח|לקוחה|משתמש|משתמשת) יקרה?\b|\bלקוחות יקרים\b", re.IGNORECASE)
 MAX_WORDS_TO_HARMLESS = 3
 MAX_WORDS_BETWEEN = 5  # between the action and the object of a request
 HEBREW_PREFIXES = "והבלכמש"
@@ -134,6 +153,12 @@ def check_wording(email: Email) -> list[Signal]:
     """Check what the email asks the reader to do, and whether it applies pressure."""
     requests, pressure = read_wording(split_words(f"{email.subject}\n{email.text}"))
     asks = " and ".join(f"{REQUEST_MEANINGS[tag]} ({quote})" for tag, quote in requests.items())
+    others = []
+    if email.has_split_words:
+        others.append(Signal("wording_hidden_text", "wording",
+                             "The email hides text in the middle of its words, which confuses spam filters."))
+    if NO_NAME.search(clean_spaces(remove_invisible(email.text))):
+        others.append(Signal("wording_no_name", "wording", "The email does not greet the reader by name."))
     if requests and pressure:
         signal = Signal("wording_request_with_pressure", "wording",
                         f"The text asks the reader to {asks}, and applies pressure ({pressure}).")
@@ -142,6 +167,6 @@ def check_wording(email: Email) -> list[Signal]:
     elif pressure:
         signal = Signal("wording_pressure", "wording", f"The text applies pressure ({pressure}).")
     else:
-        return []
+        return others
     signal.tags = set(requests)
-    return [signal]
+    return [signal, *others]
