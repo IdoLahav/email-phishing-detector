@@ -1441,7 +1441,7 @@ def test_site_needs_the_password(private):
     assert private.get("/api/scans", auth=("team", "right")).status_code == 200
 
 
-@pytest.mark.parametrize("value", ["", "Basic", "Basic %%%", "Basic /////w==", "Basic dGVhbQ==", "Bearer", "Bearer a=b",
+@pytest.mark.parametrize("value", ["", "Basic", "Basic %%%", "Basic /////w==", "Basic dGVhbQ==", "Basic \xe9", "Bearer", "Bearer a=b",
                                    "Bearer \xe9", "Digest a=b"])
 def test_malformed_login_is_refused(private, value):
     assert private.post("/api/scan", headers={"Authorization": value}).status_code == 401
@@ -1550,6 +1550,7 @@ def test_database_password_is_read_once(connects):
     assert (password.connect(), password.connect()) == ("connection", "connection")
     assert secrets.asked == ["db"]
     assert (connects[0]["host"], connects[0]["user"], connects[0]["sslmode"]) == ("host.test", "u", "verify-full")
+    assert connects[0]["connect_timeout"] == 5 and "statement_timeout=5000" in connects[0]["options"]
 
 
 def test_changed_database_password_is_read_again(connects):
@@ -1609,11 +1610,29 @@ def test_cache_keeps_a_date_for_a_day():
     assert [ex for _, ex in cache.kept.values()] == [86400]
 
 
-@pytest.mark.parametrize("error", [redis.TimeoutError(), redis.ConnectionError(), OSError()])
+@pytest.mark.parametrize("error", [redis.TimeoutError(), redis.ConnectionError(), OSError(), AttributeError()])
 def test_broken_cache_is_a_miss(error):
     dates = cloud.DomainDates(FakeCache(error))
     assert dates.get("x.com") is None
     assert dates.set("x.com", datetime.datetime.now(datetime.UTC)) is None
+
+
+def test_cache_connection_is_encrypted_and_short():
+    pool = cloud.connect_cache("cache.test").cache.connection_pool
+    assert pool.connection_class is redis.SSLConnection
+    assert pool.connection_kwargs["socket_timeout"] < 1 and pool.connection_kwargs["socket_connect_timeout"] < 1
+
+
+def test_dead_database_connection_is_replaced(postgres_url):
+    engine = cloud.connect_database(FakeSecrets(), "db", "host.test")
+    engine = create_engine(postgres_url, pool_pre_ping=engine.pool._pre_ping)
+    server = web.create_app(engine, network=False).test_client()
+    assert server.get("/api/scans").status_code == 200
+    with psycopg.connect(postgres_url.replace("+psycopg", ""), autocommit=True) as other:
+        other.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                      " WHERE datname = current_database() AND pid <> pg_backend_pid()")
+    assert server.get("/api/scans").status_code == 200
+    engine.dispose()
 
 
 @pytest.mark.parametrize("value", ["", "nonsense", "2020-05-01"])

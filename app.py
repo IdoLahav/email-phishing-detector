@@ -75,7 +75,10 @@ def check_login(login: Login | None) -> None:
         if not ipaddress.ip_address(request.remote_addr or "0.0.0.0").is_loopback:
             abort(403, "This server has no password, so it only answers its own computer.")
         return
-    sent = request.authorization
+    try:
+        sent = request.authorization
+    except ValueError:  # letters that are not ASCII
+        sent = None
     has_key = sent and sent.type == "bearer" and same(sent.token or "", login.api_key)
     has_password = sent and sent.type == "basic" and same(f"{sent.username}:{sent.password}",
                                                           f"{login.username}:{login.password}")

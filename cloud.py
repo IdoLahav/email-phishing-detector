@@ -88,11 +88,10 @@ class DomainDates:
     def get(self, domain: str) -> datetime.datetime | None:
         """Return the date of a domain, or None if it is not known."""
         try:
-            date = datetime.datetime.fromisoformat(self.cache.get(f"domain-date:{domain}") or "")
-            return date if date.tzinfo else None
-        except ValueError:
-            return None
-        except (redis.RedisError, OSError) as error:
+            text = self.cache.get(f"domain-date:{domain}")
+            date = datetime.datetime.fromisoformat(text) if text else None
+            return date if date and date.tzinfo else None
+        except Exception as error:
             log.warning("The cache failed: %s", type(error).__name__)
             return None
 
@@ -100,7 +99,7 @@ class DomainDates:
         """Keep the date of a domain for a day."""
         try:
             self.cache.set(f"domain-date:{domain}", date.isoformat(), ex=DAY)
-        except (redis.RedisError, OSError) as error:
+        except Exception as error:
             log.warning("The cache failed: %s", type(error).__name__)
 
 
