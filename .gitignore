@@ -5,3 +5,8 @@ __pycache__/
 datasets/
 .env
 .superpowers/
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfplan
+*.zip
