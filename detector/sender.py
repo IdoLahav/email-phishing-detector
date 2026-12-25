@@ -2,7 +2,9 @@
 import functools
 import json
 import re
+import threading
 import unicodedata
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from http.client import HTTPException
 from urllib.request import urlopen
@@ -23,6 +25,8 @@ MAX_NAME_WORDS = 50  # no real name is longer, and comparing thousands of words 
 EMAIL_ADDRESS = re.compile(r"[^\s@<>\"']{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)", re.IGNORECASE)
 SITE_NAME = re.compile(r"(?<![a-z0-9.-])[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+", re.IGNORECASE)
 DMARC_FAIL = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
+LOOKUP_SECONDS = 5  # the longest time that a scan waits for the age of a domain
+shared_dates = None  # cloud.py puts here a cache that all the servers share
 DOMAIN_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}", re.IGNORECASE)
 
 
@@ -146,8 +150,7 @@ def check_sender(email: Email) -> list[Signal]:
     return signals
 
 
-@functools.lru_cache(maxsize=1000)  # an error is not remembered, so a failed lookup is tried again
-def registration_date(domain: str) -> datetime:
+def ask_registry(domain: str) -> datetime:
     """Ask the public registry (RDAP) when a domain was registered. Raises an error if unknown."""
     with urlopen(f"https://rdap.org/domain/{domain}", timeout=3) as answer:
         events = json.loads(answer.read(1_000_000))["events"]
@@ -156,12 +159,42 @@ def registration_date(domain: str) -> datetime:
     return date if date.tzinfo else date.replace(tzinfo=timezone.utc)
 
 
+ask_registry_once = functools.lru_cache(maxsize=1000)(ask_registry)  # an error is not remembered
+
+
+def registration_date(domain: str) -> datetime:
+    """Return when a domain was registered, from the memory if it is there."""
+    if shared_dates is None:
+        return ask_registry_once(domain)
+    date = shared_dates.get(domain)
+    if date is None:
+        date = ask_registry(domain)
+        shared_dates.set(domain, date)
+    return date
+
+
+def within(seconds: float, function, *arguments):
+    """Return the answer of a function, or raise TimeoutError if it takes longer than this."""
+    answer = Future()
+
+    def run():
+        """Keep the answer or the error for the waiting code."""
+        try:
+            answer.set_result(function(*arguments))
+        except Exception as error:
+            answer.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()  # a thread that is still waiting does not hold the program open
+    return answer.result(seconds)
+
+
 def domain_age_days(domain: str) -> int | None:
     """Return how many days ago a domain was registered, or None if that is unknown."""
     try:
         domain = domain.encode("idna").decode()
         if not DOMAIN_NAME.fullmatch(domain) or is_ip_address(domain):  # nothing but a plain domain may leave the computer
             return None
-        return (datetime.now(timezone.utc) - registration_date(domain)).days
+        date = within(LOOKUP_SECONDS, registration_date, domain)
+        return (datetime.now(timezone.utc) - date).days
     except (OSError, HTTPException, ValueError, LookupError, TypeError, StopIteration, RecursionError):
         return None

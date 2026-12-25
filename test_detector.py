@@ -9,6 +9,7 @@ import os
 import quopri
 import re
 import sqlite3
+import threading
 import time
 import tracemalloc
 import zipfile
@@ -777,10 +778,10 @@ def rdap(monkeypatch):
 
     fake = FakeRdap()
     fake.requests = []
-    sender.registration_date.cache_clear()
+    sender.ask_registry_once.cache_clear()
     monkeypatch.setattr(sender, "urlopen", fake_urlopen)
     yield fake
-    sender.registration_date.cache_clear()
+    sender.ask_registry_once.cache_clear()
 
 
 def registered_days_ago(days):
@@ -810,6 +811,37 @@ def test_failed_lookup_is_tried_again_next_time(rdap):
     assert domain_age_days("some.com") is None
     rdap.answer = registered_days_ago(40)
     assert domain_age_days("some.com") == 40
+
+
+def test_slow_registry_does_not_hold_a_scan(monkeypatch):
+    is_over = threading.Event()
+
+    class SlowAnswer(io.BytesIO):
+        def read(self, size=-1):
+            """Send nothing until the test is over."""
+            is_over.wait(3)
+            return b"{}"
+
+    monkeypatch.setattr(sender, "urlopen", lambda url, timeout: SlowAnswer())
+    monkeypatch.setattr(sender, "LOOKUP_SECONDS", 0.2, raising=False)
+    start = time.perf_counter()
+    assert domain_age_days("slow.com") is None
+    assert time.perf_counter() - start < 1
+    is_over.set()
+
+
+def test_shared_dates_are_used_before_the_registry(rdap, monkeypatch):
+    class SharedDates(dict):
+        set = dict.__setitem__
+
+    shared = SharedDates({"known.com": datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=9, hours=1)})
+    monkeypatch.setattr(sender, "shared_dates", shared, raising=False)
+    rdap.answer = registered_days_ago(5)
+    assert (domain_age_days("known.com"), domain_age_days("new.com"), domain_age_days("new.com")) == (9, 5, 5)
+    assert [url for url, _ in rdap.requests] == ["https://rdap.org/domain/new.com"]
+    del shared["new.com"]  # a date that the shared cache dropped is not kept by the server
+    domain_age_days("new.com")
+    assert len(rdap.requests) == 2
 
 
 @pytest.mark.parametrize("domain", ["evil.com/../x", "evil.com?x=1", "a b.com", "", "localhost", "a" * 300 + ".com", "10.0.0.12"])
