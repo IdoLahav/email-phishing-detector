@@ -1659,3 +1659,28 @@ def test_ways_to_split_a_word(piece):
 def test_split_words_inside_a_tag_that_looks_hidden(start, end):
     e = parse_email(make_email("a@x.com", html=start + hidden("display:none") + end))
     assert {"wording_hidden_text", "wording_request_with_pressure"} <= {signal.id for signal in check_wording(e)}
+
+
+@pytest.mark.parametrize("empty", [
+    "<img hidden>", '<input style="display:none">', "<meta hidden>", "<image hidden>", "<td hidden>", "<tr hidden>",
+])
+def test_empty_hidden_tag_does_not_hide_the_words_after_it(empty):
+    split = HIDDEN + empty
+    e = parse_email(make_email("a@x.com", html=f"<p>Urgent: please con{split}firm your pass{split}word, con{split}firm</p>"))
+    assert [signal.id for signal in check_wording(e)] == ["wording_request_with_pressure", "wording_hidden_text"]
+
+
+@pytest.mark.parametrize("wrapper", ["<wbr hidden>", '<div style="font-size:0">'])
+def test_split_words_inside_many_hidden_tags(wrapper):
+    e = parse_email(make_email("a@x.com", html="<div>" + wrapper * 5 + hidden("display:none") + "</div>" * 6))
+    assert {"wording_hidden_text", "wording_request_with_pressure"} <= {signal.id for signal in check_wording(e)}
+
+
+def test_hidden_text_before_a_dot_in_a_link():
+    e = parse_email(make_email("a@x.com", html=f'<a href="https://evil.example/">paypal{HIDDEN}.com</a>'))
+    assert [signal.id for signal in check_links(e)] == ["link_text_mismatch"]
+
+
+def test_ordinary_hidden_preview_is_not_read_twice():
+    e = parse_email(make_email("a@x.com", html='<div style="display:none">Preview</div><p>Hello there</p>'))
+    assert e.text.count("Hello") == 1

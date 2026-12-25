@@ -84,8 +84,9 @@ def one_line(text: str) -> str:
 
 def remove_invisible(text: str) -> str:
     """Remove characters that are not shown, such as a soft hyphen or a zero-width space."""
-    return "".join(letter for letter in text
-                   if unicodedata.category(letter) != "Cf" and letter not in SKIPPED_MARKS)
+    invisible = {ord(letter): None for letter in set(text)  # each different letter is looked up only once
+                 if unicodedata.category(letter) == "Cf" or letter in SKIPPED_MARKS}
+    return text.translate(invisible) if invisible else text
 
 
 def decode_bytes(data: bytes, charset: str) -> str:

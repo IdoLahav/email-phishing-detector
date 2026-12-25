@@ -24,11 +24,15 @@ CONTROL_CHARACTERS = "".join(map(chr, range(33)))  # browsers ignore these aroun
 HIDING_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|(?:font-size|opacity|max-height)\s*:\s*0(?![.0]*[1-9])",
                           re.IGNORECASE)
 MIN_SPLIT_WORDS = 3  # fewer than this can be an accident
-HIDDEN_LEVELS = 3  # how many levels of hidden text inside hidden text are read separately
+HIDDEN_LEVELS = 3  # how many levels of hidden text inside hidden text are tried, besides the deepest one
+# Tags that cannot contain text, so hiding them hides nothing.
+EMPTY_TAGS = {"area", "base", "basefont", "bgsound", "br", "col", "embed", "hr", "image", "img", "input", "keygen",
+              "link", "meta", "param", "source", "track", "wbr"}
+TABLE_PARTS = {"caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"}  # ignored outside a table
 BLOCK_TAGS = {"br", "p", "div", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6"}
 
 
-@dataclass
+@dataclass(frozen=True)
 class Link:
     """A web link found in the email."""
     url: str
@@ -78,10 +82,11 @@ class HtmlReader(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         """Remember links, hidden parts, hidden code and line breaks."""
+        if tag in TABLE_PARTS and not self.open_counts["table"]:  # a browser ignores it
+            return
         attrs = dict(attrs)
-        hides = "hidden" in attrs or bool(HIDING_STYLE.search(attrs.get("style") or ""))
-        self.open_tags.append((tag, hides, len(self.pieces)))
-        self.open_counts[tag] += 1
+        if tag not in EMPTY_TAGS:
+            self.open_tag(tag, attrs)
         if tag in ("script", "style"):
             self.inside_code = True
         elif tag == "a":
@@ -122,6 +127,12 @@ class HtmlReader(HTMLParser):
             self.anchors[-1][2] = len(self.pieces)
             self.inside_link = False
 
+    def open_tag(self, tag, attrs):
+        """Remember a tag that can contain text, and whether it hides it."""
+        hides = "hidden" in attrs or bool(HIDING_STYLE.search(attrs.get("style") or ""))
+        self.open_tags.append((tag, hides, len(self.pieces)))
+        self.open_counts[tag] += 1
+
     def close_tag(self, tag):
         """Close a tag and every tag inside it. Only a part that was closed counts as hidden."""
         while self.open_counts[tag]:
@@ -146,24 +157,25 @@ def without_hidden(pieces: list[str], levels: list[int], hidden_from: int) -> tu
         if level >= hidden_from:
             after_hidden = after_hidden or bool(piece.strip())
         elif piece:
-            split_words += after_hidden and last.isalnum() and piece[0].isalnum()
+            split_words += after_hidden and bool(last.strip()) and not piece[0].isspace()
             shown.append(piece)
             last, after_hidden = piece[-1], False
     return clean_spaces("".join(shown)), split_words
 
 
-def read_versions(pieces: list[str], levels: list[int]) -> tuple[list[str], int]:
-    """Return the full text, then the text without its hidden parts, and how many words the hidden parts split.
+def read_shown_text(pieces: list[str], levels: list[int]) -> tuple[str, int]:
+    """Return the text without the hidden parts that split its words, and how many words they split.
 
-    The full text always comes too, so that marking text as hidden cannot keep it from the checks. A sender can also
-    make the whole email look hidden to us but not to a browser, so the deeper hidden levels are removed separately.
+    A sender can make the whole email look hidden to us but not to a browser. So hidden parts are removed at several
+    levels, one at a time, and the level that joins the most words is the one that is used.
     """
-    versions, most_split = [clean_spaces("".join(pieces))], 0
-    for level in range(1, min(max(levels, default=0), HIDDEN_LEVELS) + 1):
+    best_text, most_split = "", 0
+    deepest = max(levels, default=0)
+    for level in sorted({*range(1, min(deepest, HIDDEN_LEVELS) + 1), deepest} - {0}):
         text, split_words = without_hidden(pieces, levels, level)
-        versions.append(text)
-        most_split = max(most_split, split_words)
-    return list(dict.fromkeys(versions)), most_split
+        if split_words > most_split:
+            best_text, most_split = text, split_words
+    return best_text, most_split
 
 
 def split_url(url: str) -> SplitResult | None:
@@ -230,12 +242,17 @@ def read_html(html: str) -> tuple[str, list[Link], bool]:
     levels = reader.hidden_levels()
     links = []
     for href, start, end in reader.anchors:
-        for text in read_versions(reader.pieces[start:end], levels[start:end])[0]:
-            links.append(make_link(href.strip(), text))
+        links.append(make_link(href.strip(), clean_spaces("".join(reader.pieces[start:end]))))
+        shown_text, split_words = read_shown_text(reader.pieces[start:end], levels[start:end])
+        if split_words:
+            links.append(make_link(href.strip(), shown_text))
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
-    versions, split_words = read_versions(reader.pieces, levels)
-    return "\n".join(versions), links, split_words >= MIN_SPLIT_WORDS
+    text = clean_spaces("".join(reader.pieces))
+    shown_text, split_words = read_shown_text(reader.pieces, levels)
+    if split_words:  # the full text stays too, so that marking text as hidden cannot keep it from the checks
+        text += "\n" + shown_text
+    return text, links, split_words >= MIN_SPLIT_WORDS
 
 
 def decode_part(part) -> str:

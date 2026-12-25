@@ -97,7 +97,7 @@ def link_signals(link: Link) -> list[Signal]:
 def check_links(email: Email) -> list[Signal]:
     """Check all links, reporting each deception once however many links repeat it."""
     found = {}
-    for link in email.links:
+    for link in dict.fromkeys(email.links):  # each different link once
         for signal in link_signals(link):
             found.setdefault((signal.id, signal.key), signal)
     return list(found.values())
