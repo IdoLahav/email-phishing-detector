@@ -2,6 +2,7 @@
 import datetime
 import hashlib
 import os
+import traceback
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 from sqlalchemy import JSON, Index, Text, create_engine, select
@@ -123,7 +124,7 @@ def create_app(database_url: str | None = None, network: bool = True) -> Flask:
 
     @app.errorhandler(Exception)
     def show_error(error):
-        """Turn every failure into a JSON answer. Only its type is logged, because its text can hold email content."""
+        """Turn every failure into a JSON answer. Its text is not logged, because it can hold email content."""
         if isinstance(error, InvalidEmail):
             return {"error": str(error)}, 400
         if isinstance(error, HTTPException):
@@ -131,7 +132,9 @@ def create_app(database_url: str | None = None, network: bool = True) -> Flask:
             response.data = app.json.dumps({"error": TOO_LARGE if error.code == 413 else error.description})
             response.content_type = "application/json"
             return response
-        app.logger.error("%s failed: %s", request.path, type(error).__name__)
+        place = traceback.extract_tb(error.__traceback__)[-1]
+        app.logger.error("%s failed: %s at %s:%s", request.path, type(error).__name__,
+                         os.path.basename(place.filename), place.lineno)
         if isinstance(error, SQLAlchemyError):
             return {"error": "The scan history is not available. Try again later."}, 503
         return {"error": "Something went wrong. Try again later."}, 500
@@ -140,4 +143,4 @@ def create_app(database_url: str | None = None, network: bool = True) -> Flask:
 
 
 if __name__ == "__main__":
-    create_app().run(host="127.0.0.1", port=5000)
+    create_app().run(host="127.0.0.1", port=5000, debug=False)

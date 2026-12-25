@@ -1377,7 +1377,13 @@ def test_log_holds_no_text_from_the_email(client, monkeypatch, caplog):
     monkeypatch.setattr(web, "analyze", fail)
     response = scan(client, FLAGGED)
     assert response.status_code == 500 and "secretword" not in response.text
-    assert "RuntimeError" in caplog.text and "secretword" not in caplog.text
+    assert "RuntimeError at test_detector.py:" in caplog.text and "secretword" not in caplog.text
+
+
+def test_database_can_be_chosen_by_a_setting(database, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
+    scan(web.create_app(network=False).test_client(), FLAGGED)
+    assert database.exists()
 
 
 def test_no_database_connection_is_held_during_the_network_check(database, monkeypatch):
