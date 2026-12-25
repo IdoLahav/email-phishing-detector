@@ -5,6 +5,7 @@ import email
 import email.policy
 import io
 import json
+import sqlite3
 import time
 import tracemalloc
 import zipfile
@@ -12,6 +13,7 @@ from email.message import EmailMessage
 
 import pytest
 
+import app as web
 import detector
 from detector import analyze, names, parsing, sender
 from detector.__main__ import main
@@ -1235,3 +1237,159 @@ def test_long_names_inside_a_zip_are_checked_quickly():
     start = time.perf_counter()
     check_attachments(e)
     assert time.perf_counter() - start < 2
+
+
+@pytest.fixture
+def database(tmp_path):
+    """Return the path of a temporary history file."""
+    return tmp_path / "scans.db"
+
+
+@pytest.fixture
+def client(database):
+    """Return a client that sends requests to the web server without a network."""
+    return web.create_app(f"sqlite:///{database}", network=False).test_client()
+
+
+def scan(client, raw):
+    """Upload an email file. The request is built by hand, because Flask's test client leaves large files open."""
+    start = b'--edge\r\nContent-Disposition: form-data; name="email"; filename="mail.eml"\r\n\r\n'
+    return client.post("/api/scan", data=start + raw + b"\r\n--edge--\r\n",
+                       content_type="multipart/form-data; boundary=edge")
+
+
+def signal_ids(response):
+    """Return the ids of the signs in a scan."""
+    return {signal["id"] for signal in response.json["signals"]}
+
+
+FLAGGED = make_email("Support <bad@x.com>", subject="First", reply_to="other@y.net",
+                     body="Your account will be suspended. Confirm your password at http://192.0.2.10/login")
+
+
+def test_scan_is_returned_listed_and_reopened(client):
+    first = scan(client, FLAGGED)
+    second = scan(client, make_email("Dana <dana@z.com>", subject="שלום"))
+    assert first.status_code == 200
+    assert first.json["score"] >= 60 and first.json["verdict"] == "Likely phishing"
+    assert client.get(f"/api/scans/{first.json['id']}").json == first.json
+    listed = client.get("/api/scans").json
+    assert [row["id"] for row in listed] == [second.json["id"], first.json["id"]]
+    assert set(listed[0]) == {"id", "created_at", "sender", "subject", "score", "verdict"}
+    assert (listed[0]["sender"], listed[0]["subject"]) == ("Dana <dana@z.com>", "שלום")
+
+
+def test_scan_time_is_utc(client):
+    saved = datetime.datetime.fromisoformat(scan(client, FLAGGED).json["created_at"])
+    assert saved.utcoffset() == datetime.timedelta(0)
+    assert abs(datetime.datetime.now(datetime.UTC) - saved) < datetime.timedelta(minutes=1)
+
+
+def test_history_survives_a_restart(client, database):
+    saved = scan(client, FLAGGED).json
+    restarted = web.create_app(f"sqlite:///{database}", network=False).test_client()
+    assert restarted.get(f"/api/scans/{saved['id']}").json == saved
+
+
+def test_only_the_newest_50_scans_are_listed(client):
+    for _ in range(51):
+        scan(client, b"From: a@x.com\r\n\r\nhi")
+    assert [row["id"] for row in client.get("/api/scans").json] == list(range(51, 1, -1))
+
+
+@pytest.mark.parametrize("upload", [None, b"", b"\x00\x01\x02" * 50])
+def test_missing_or_invalid_file_is_refused(client, upload):
+    response = client.post("/api/scan") if upload is None else scan(client, upload)
+    assert response.status_code == 400 and response.json["error"]
+    assert client.get("/api/scans").json == []
+
+
+def test_too_large_file_is_refused(client):
+    response = scan(client, b"From: a@x.com\r\n\r\n" + b"a" * parsing.MAX_FILE_SIZE)
+    assert response.status_code == 413 and "10MB" in response.json["error"]
+
+
+def test_huge_upload_is_refused_before_it_is_read(client):
+    response = client.post("/api/scan", data=bytes(20_000_000), content_type="multipart/form-data; boundary=x")
+    assert response.status_code == 413 and "10MB" in response.json["error"]
+
+
+def test_file_of_the_largest_allowed_size_is_accepted(client):
+    start = b"From: a@x.com\r\n\r\n"
+    assert scan(client, start + b"a\n" * ((parsing.MAX_FILE_SIZE - len(start)) // 2)).status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/api/scans/1", "/api/scans/99999999999999999999", "/api/scans/x", "/nothing"])
+def test_unknown_page_or_scan(client, path):
+    response = client.get(path)
+    assert response.status_code == 404 and response.json["error"]
+
+
+def test_wrong_method_is_a_json_error(client):
+    response = client.get("/api/scan")
+    assert response.status_code == 405 and response.json["error"] and "POST" in response.headers["Allow"]
+
+
+def test_another_email_from_a_flagged_sender(client):
+    scan(client, FLAGGED)
+    again = scan(client, make_email("Other name <BAD@x.com>", subject="Second"))
+    assert "sender_flagged_before" in signal_ids(again)
+
+
+def test_unsuspicious_sender_is_not_flagged(client):
+    scan(client, make_email("good@x.com", subject="First"))
+    assert scan(client, make_email("good@x.com", subject="Second")).json["score"] == 0
+
+
+def test_same_file_gets_the_same_score(client):
+    first, second = scan(client, FLAGGED).json, scan(client, FLAGGED).json
+    assert (first["score"], first["signals"]) == (second["score"], second["signals"])
+
+
+def test_email_body_is_not_saved(client, database):
+    scan(client, make_email("a@x.com", subject="Shown", body="zebraword", attachments=[("a.txt", b"lionword")]))
+    saved = database.read_bytes()
+    assert b"Shown" in saved
+    assert b"zebraword" not in saved and b"lionword" not in saved
+
+
+def test_hostile_sender_and_subject_are_saved(client):
+    raw = b"From: =?utf-8?b?AA==?= <" + b"a" * 5_000 + b"\xff@x.com>\r\nSubject: " + b"=?utf-8?b?AA==?=\xed\xa0\x80s" * 3_000
+    response = scan(client, raw + b"\r\n\r\nhi")
+    assert response.status_code == 200 and "Sender history" not in response.json["not_checked"]
+    row = client.get("/api/scans").json[0]
+    assert all(len(row[name]) < 300 and row[name].isprintable() for name in ("sender", "subject"))
+
+
+def test_health(client, database):
+    assert client.get("/health").json == {"status": "ok"}
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE scans")
+    connection.close()
+    for response in (client.get("/health"), client.get("/api/scans"), scan(client, FLAGGED)):
+        assert response.status_code == 503 and response.json["error"]
+
+
+def test_log_holds_no_text_from_the_email(client, monkeypatch, caplog):
+    def fail(raw, **options):
+        raise RuntimeError("secretword")
+
+    monkeypatch.setattr(web, "analyze", fail)
+    response = scan(client, FLAGGED)
+    assert response.status_code == 500 and "secretword" not in response.text
+    assert "RuntimeError" in caplog.text and "secretword" not in caplog.text
+
+
+def test_no_database_connection_is_held_during_the_network_check(database, monkeypatch):
+    server = web.create_app(f"sqlite:///{database}")
+    in_use = []
+    monkeypatch.setattr(sender, "domain_age_days", lambda domain: in_use.append(server.extensions["database"].pool.checkedout()))
+    assert scan(server.test_client(), FLAGGED).status_code == 200
+    assert in_use == [0]
+
+
+def test_flagged_sender_is_found_with_an_index(client, database):
+    connection = sqlite3.connect(database)
+    plan = connection.execute("EXPLAIN QUERY PLAN SELECT id FROM scans WHERE sender_address = 'a' AND score >= 60").fetchall()
+    connection.close()
+    assert "USING" in str(plan) and "INDEX" in str(plan)

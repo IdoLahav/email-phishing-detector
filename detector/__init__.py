@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 
 from detector import sender
 from detector.attachments import check_attachments
+from detector.headers import one_line
 from detector.links import check_links
 from detector.parsing import Email, parse_email
 from detector.scoring import Signal, advice_for, name_attack, score_signals, verdict_for
@@ -29,6 +30,7 @@ class Result:
     signals: list[Signal]
     not_checked: list[str]
     sender: str
+    sender_address: str
     subject: str
 
     def to_dict(self) -> dict:
@@ -51,7 +53,7 @@ def check_domain_age(email: Email) -> list[Signal] | None:
 
 def check_history(email: Email, flagged_before: Callable[[str], bool]) -> list[Signal]:
     """Check whether an earlier email from the same address was suspicious."""
-    address = email.sender_address.lower()
+    address = one_line(email.sender_address.lower())
     if not address or not flagged_before(address):
         return []
     return [Signal("sender_flagged_before", "sender", "An earlier email from this address was found suspicious.")]
@@ -90,4 +92,4 @@ def analyze(raw: bytes, network: bool = True, flagged_before: Callable[[str], bo
     attack = name_attack(signals)
     shown_sender = f"{email.sender_name} <{email.sender_address}>" if email.sender_name else email.sender_address
     return Result(score, verdict_for(score), attack, advice_for(score, attack), counted, not_checked,
-                  shown_sender, email.subject)
+                  one_line(shown_sender), one_line(email.sender_address.lower()), one_line(email.subject))

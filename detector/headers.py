@@ -9,6 +9,7 @@ import unicodedata
 from urllib.parse import unquote_to_bytes
 
 MAX_HEADER_LENGTH = 100_000  # an email with a longer header is refused
+MAX_SHOWN_LENGTH = 200
 # Characters that browsers skip in a host name although they are not format characters.
 SKIPPED_MARKS = {"\u034f", "\u180b", "\u180c", "\u180d", "\u180f",
                  *map(chr, range(0xfe00, 0xfe10)), *map(chr, range(0xe0100, 0xe01f0))}
@@ -69,6 +70,16 @@ def shorten(text: str, limit: int) -> str:
     """Shorten a long text by removing its middle. The end stays, because it can hold the real address or ending."""
     half = limit // 2
     return text if len(text) <= limit else f"{text[:half]}...{text[-half:]}"
+
+
+def printable(text: str) -> str:
+    """Remove characters that could control the terminal or change the order of the text."""
+    return "".join(letter if letter.isprintable() else " " for letter in text)
+
+
+def one_line(text: str) -> str:
+    """Prepare a text from the email to be shown and saved: one line, printable and not too long."""
+    return shorten(clean_spaces(printable(text)), MAX_SHOWN_LENGTH)
 
 
 def remove_invisible(text: str) -> str:

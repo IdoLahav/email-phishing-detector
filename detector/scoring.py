@@ -52,6 +52,7 @@ class Signal:
         return POINTS[self.id]
 
 
+PHISHING_SCORE = 60  # from this score on, the email is likely phishing
 # Signs that someone pretends to be another sender.
 IMPERSONATION = {"sender_impersonation", "sender_mixed_letters", "sender_name_has_other_address", "sender_dmarc_fail"}
 ADVICE = {
@@ -77,7 +78,7 @@ def score_signals(signals: list[Signal]) -> tuple[int, list[Signal]]:
 
 def verdict_for(score: int) -> str:
     """Return the conclusion for a score."""
-    if score >= 60:
+    if score >= PHISHING_SCORE:
         return "Likely phishing"
     return "Suspicious, worth checking" if score >= 30 else "No significant suspicion found"
 
