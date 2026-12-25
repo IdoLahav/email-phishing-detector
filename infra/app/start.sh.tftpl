@@ -43,6 +43,7 @@ venv/bin/pip install --no-cache-dir --retries 10 -r requirements.txt
 curl -fsS --retry 10 --retry-all-errors -o rds.pem https://truststore.pki.rds.amazonaws.com/eu-north-1/eu-north-1-bundle.pem
 
 # The access log has no headers, so the password is never in it. raw_uri is still encoded, so a visitor cannot forge a line.
+# ProtectHome must be tmpfs: with "true", Postgres fails when it looks for a certificate in the closed home folder.
 cat > /etc/systemd/system/detector.service <<'UNIT'
 [Unit]
 Description=Phishing detector
@@ -65,7 +66,7 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=tmpfs
 ReadWritePaths=/var/log/detector
 
 [Install]
