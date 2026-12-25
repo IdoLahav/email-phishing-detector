@@ -1813,3 +1813,63 @@ def test_addresses_in_long_text_are_found_quickly(text):
     start = time.perf_counter()
     parse_email(text.encode())
     assert time.perf_counter() - start < 8
+
+
+@pytest.mark.parametrize("charset", ["charset=undefined", "charset=idna", "charset=punycode", "charset*=utf-8''%00"])
+@pytest.mark.parametrize("coding", ["base64", "quoted-printable"])
+def test_strange_charset_in_an_attached_email_does_not_crash(charset, coding):
+    raw = (f"From: a@x.com\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: {coding}\r\n\r\n"
+           f"Content-Type: text/plain; {charset}\r\n\r\n").encode() + b"\xff"
+    assert parse_email(raw).sender_address == "a@x.com"
+
+
+@pytest.mark.parametrize("text, host", [
+    ("היכנסו ל-paypal.com/activity", "paypal.com"), ("ראו ב-google.com/maps", "google.com"), ("לleumi.co.il/contact", "leumi.co.il"),
+])
+def test_hebrew_prefix_is_not_part_of_an_address(text, host):
+    e = parse_email(make_email("a@x.com", body=text))
+    assert [link.host for link in e.links] == [host] and check_links(e) == []
+
+
+def test_hebrew_prefix_does_not_hide_a_sign():
+    ids = {signal.id for signal in check_links(parse_email(make_email("a@x.com", body="ב-bit.ly/abc וגם ב-www.paypa1.com")))}
+    assert {"link_shortener", "link_impersonation"} <= ids
+
+
+@pytest.mark.parametrize("address", ["paypa1.com/", "paypa1.com:8080/login"])
+def test_more_addresses_without_https(address):
+    assert [link.host for link in parse_email(make_email("a@x.com", body=f"Go to {address} now")).links] == ["paypa1.com"]
+
+
+def test_attached_emails_are_not_read_many_times_quickly():
+    block = (b"Content-Type: message/rfc822\nContent-Transfer-Encoding: quoted-printable\n\n"
+             b"Content-Type: application/x; name=a.eml\n\n")
+    start = time.perf_counter()
+    try:
+        analyze(b"From: a@x.com\n" + block * 5 + b"hello there " * 100_000, network=False)
+    except InvalidEmail:
+        pass
+    assert time.perf_counter() - start < 4
+
+
+@pytest.mark.parametrize("before", [b"\r\n", b"\xef\xbb\xbf", b"Original message\r\n"])
+def test_attached_email_with_text_before_its_headers(before):
+    inner = before + base64_email("Confirm at http://192.0.2.10/l")
+    raw = make_email("a@x.com", attachments=[("a.eml", inner)])
+    assert "192.0.2.10" in {link.host for link in parse_email(raw).links}
+
+
+def base64_email(text):
+    """Build an email whose text is coded, so that it is found only if the headers are read."""
+    return b"From: b@y.com\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.b64encode(text.encode())
+
+
+@pytest.mark.parametrize("extra", [b"\xff", b"\xe9"])
+def test_one_damaged_letter_does_not_hide_hebrew_text(extra):
+    r = analyze("דחוף: הזן סיסמה תוך 24 שעות ".encode() + extra, network=False)
+    assert "wording_request_with_pressure" in {signal.id for signal in r.signals}
+
+
+def test_text_that_starts_like_a_header_is_not_lost():
+    e = parse_email(b"Received: your refund\nLink: http://192.0.2.10/login")
+    assert "refund" in e.text and e.links

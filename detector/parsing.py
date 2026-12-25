@@ -18,8 +18,10 @@ from detector.names import extract_domain, is_ip_address
 TOO_NESTED = "The email has too many messages nested inside each other."
 MAX_FILE_SIZE = 10 * 1024 * 1024
 URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
-# Mail programs also turn "www.site.com" and "site.com/page" into links.
-BARE_ADDRESS = re.compile(r"""(?<![\w@./-])(?:www\.|(?:[\w-]+\.)+[^\W\d_]{2,}/)[^\s<>"']+""", re.IGNORECASE)
+# Mail programs also turn "www.site.com" and "site.com/page" into links. A Hebrew prefix, as in "ל-site.com/page",
+# is not part of the address.
+BARE_ADDRESS = re.compile(r"""(?<![\w@./-])(?:[א-ת]{1,3}-?(?=[a-z0-9]))?"""
+                          r"""(www\.[^\s<>"']+|(?:[\w-]+\.)+[^\W\d_]{2,}(?::\d{1,5})?/[^\s<>"']*)""", re.IGNORECASE)
 # The start of a URL: "https://", then the user and host part, then everything else.
 URL_PARTS = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/?#]*)(.*)", re.IGNORECASE | re.DOTALL)
 # No working host name is this long, and Python gets very slow on a long one.
@@ -35,7 +37,7 @@ BETWEEN_VERSIONS = "\n" + "x " * 10  # keeps the words of two versions too far a
 EMPTY_TAGS = {"area", "base", "basefont", "bgsound", "br", "col", "embed", "hr", "image", "img", "input", "keygen",
               "link", "meta", "param", "source", "track", "wbr"}
 TABLE_PARTS = {"caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"}  # ignored outside a table
-MAX_ATTACHED_LEVELS = 10  # emails attached inside each other
+MAX_ATTACHED_SHARE = 3  # all attached emails together can be this many times larger than the file
 # Headers that show that a file is an email, even if its sender is missing.
 EMAIL_HEADERS = ("From", "Received", "Return-Path", "Message-ID", "MIME-Version", "Content-Type")
 LINE_BEFORE_HEADERS = re.compile(rf"([^\n]*\n)\s*(?=(?:{'|'.join(EMAIL_HEADERS)}):)".encode(), re.IGNORECASE)
@@ -312,39 +314,54 @@ def read_message(raw: bytes) -> SafeMessage:
     return email.message_from_bytes(raw, policy=PlainHeaders(message_factory=SafeMessage))
 
 
-def attached_email(part) -> SafeMessage | None:
-    """Return the email inside an attached file, if Python did not already open it."""
-    if part.get_content_type() == "message/rfc822" and part.is_multipart():
-        coding = part.get("Content-Transfer-Encoding", "").lower()
-        coded = part.get_payload(0)  # Python took the coded text for an email, so put its lines together again
-        if coding not in ("base64", "quoted-printable") or coded.is_multipart():
-            return None
-        lines = [f"{name}: {value}" for name, value in coded.raw_items()]
-        if not any(isinstance(defect, MissingHeaderBodySeparatorDefect) for defect in coded.defects):
-            lines.append("")
-        raw = "\n".join([*lines, coded.get_payload()]).encode("utf-8", "surrogateescape").lstrip()
-        as_file = read_message(f"Content-Transfer-Encoding: {coding}\n\n".encode() + raw)
-        return read_message(as_file.get_payload(decode=True))
-    if not part.is_multipart() and any(name.lower().endswith(".eml") for name in part.file_names()):
-        return read_message(part.get_payload(decode=True) or b"")
-    return None
+def open_email(raw: bytes) -> list[SafeMessage]:
+    """Read an email. If a line of text stands before its headers, that line comes first, as a message of its own."""
+    raw = raw.removeprefix(codecs.BOM_UTF8).lstrip()  # an empty line at the start would hide the headers
+    message = read_message(raw)
+    match = LINE_BEFORE_HEADERS.match(raw)
+    if match and not has_email_headers(message):
+        return [read_message(b"\n" + match.group(1)), read_message(raw[match.end():])]
+    return [message]
 
 
-def all_parts(message, level: int = 0) -> Iterator[SafeMessage]:
-    """Go over every part of an email, and of the emails attached to it."""
-    if level > MAX_ATTACHED_LEVELS:
-        raise InvalidEmail(TOO_NESTED)
-    for part in message.walk():
-        yield part
-        inner = attached_email(part)
-        if inner:
-            yield from all_parts(inner, level + 1)
+def join_lines(message) -> bytes:
+    """Return the text that Python split into headers and a body, as it was before."""
+    lines = [f"{name}: {value}" for name, value in message.raw_items()]
+    if not any(isinstance(defect, MissingHeaderBodySeparatorDefect) for defect in message.defects):
+        lines.append("")
+    return "\n".join([*lines, message.get_payload()]).encode("utf-8", "surrogateescape").lstrip()
 
 
-def read_parts(message) -> tuple[str, list[Link], list[Attachment], bool]:
+def attached_email(part) -> bytes:
+    """Return the email inside an attached file, or nothing if there is none or Python already opened it."""
+    if not part.is_multipart():
+        is_email = any(name.lower().endswith(".eml") for name in part.file_names())
+        return (part.get_payload(decode=True) or b"") if is_email else b""
+    coding = part.get("Content-Transfer-Encoding", "").lower()
+    coded = part.get_payload(0)  # Python takes the coded text itself for an email
+    if part.get_content_type() != "message/rfc822" or coding not in ("base64", "quoted-printable") or coded.is_multipart():
+        return b""
+    return read_message(f"Content-Transfer-Encoding: {coding}\n\n".encode() + join_lines(coded)).get_payload(decode=True)
+
+
+def all_parts(messages: list[SafeMessage], max_attached: int) -> Iterator[SafeMessage]:
+    """Go over every part of the messages, and of the emails attached to them."""
+    waiting, attached_size = list(messages), 0
+    while waiting:
+        for part in waiting.pop().walk():
+            yield part
+            raw = attached_email(part)
+            attached_size += len(raw)
+            if attached_size > max_attached:  # emails inside each other could otherwise be read again and again
+                raise InvalidEmail(TOO_NESTED)
+            if raw:
+                waiting += open_email(raw)
+
+
+def read_parts(messages: list[SafeMessage], max_attached: int) -> tuple[str, list[Link], list[Attachment], bool]:
     """Collect text, links and attachments from all parts, and whether hidden text splits words."""
     texts, links, attachments, has_split_words = [], [], [], False
-    for part in all_parts(message):
+    for part in all_parts(messages, max_attached):
         if part.is_multipart():  # a container: walk() visits what is inside it
             if is_file(part):  # such as a forwarded email, which has a name of its own
                 attachments.append(make_attachment(part))
@@ -374,16 +391,15 @@ def read_mailing_list(message) -> str:
 
 def body_only_email(raw: bytes) -> Email:
     """Treat a file without the headers of an email as the text of a message."""
-    try:
-        text = raw.decode("utf-8")
-    except ValueError:  # the older encoding of Hebrew text files on Windows
-        text = raw.decode("windows-1255", errors="replace")
+    text = raw.decode("utf-8", errors="replace")
+    if "\ufffd" in text:  # perhaps the older encoding of Hebrew text files on Windows, so both readings are checked
+        text += BETWEEN_VERSIONS + raw.decode("windows-1255", errors="replace")
     return Email(False, "", "", "", "", text, links_in_text(text), [], "")
 
 
 def has_email_headers(message) -> bool:
-    """Tell whether a file begins with the headers of an email."""
-    return any(header in message for header in EMAIL_HEADERS)
+    """Tell whether a file begins with the headers of an email. One header could also be a line of ordinary text."""
+    return "From" in message or sum(header in message for header in EMAIL_HEADERS) >= 2
 
 
 def parse_email(raw: bytes) -> Email:
@@ -392,20 +408,17 @@ def parse_email(raw: bytes) -> Email:
         raise InvalidEmail("The file is larger than 10MB.")
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):  # a text file that Windows calls "Unicode"
         raw = raw.decode("utf-16", errors="replace").encode("utf-8", errors="replace")
-    raw = raw.removeprefix(codecs.BOM_UTF8).lstrip()  # an empty line at the start would hide the headers
-    if not raw:
+    raw = raw.removeprefix(codecs.BOM_UTF8)
+    if not raw.strip():
         raise InvalidEmail("The file is empty.")
     if b"\x00" in raw:
         raise InvalidEmail("The file is binary, not an email.")
     try:
-        message, first_line = read_message(raw), b""
-        match = LINE_BEFORE_HEADERS.match(raw)
-        if match and not has_email_headers(message):
-            message, first_line = read_message(raw[match.end():]), match.group(1)
+        messages = open_email(raw)
+        message = messages[-1]
         if not has_email_headers(message):
             return body_only_email(raw)
-        text, links, attachments, has_split_words = read_parts(message)
-        before = body_only_email(first_line)
+        text, links, attachments, has_split_words = read_parts(messages, MAX_ATTACHED_SHARE * len(raw))
     except RecursionError:
         raise InvalidEmail(TOO_NESTED)
     sender_name, sender_address = read_sender(message.get("From", ""))
@@ -415,8 +428,8 @@ def parse_email(raw: bytes) -> Email:
         sender_address=sender_address,
         reply_to=read_addresses(message.get("Reply-To", "")),
         subject=decode_words(message.get("Subject", "")),
-        text=before.text + text,
-        links=before.links + links,
+        text=text,
+        links=links,
         attachments=attachments,
         auth_results=message.get("Authentication-Results", ""),
         mailing_list=read_mailing_list(message),

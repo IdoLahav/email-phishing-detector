@@ -41,6 +41,15 @@ class PlainHeaders(email.policy.EmailPolicy):
         return read_type(text) if name.lower().startswith("content-") else text
 
 
+def is_charset(name: str) -> bool:
+    """Tell whether Python can decode text with this charset. Some names exist but always fail."""
+    try:
+        b"\xff".decode(name, errors="replace")
+        return True
+    except (LookupError, ValueError):
+        return False
+
+
 class SafeMessage(email.message.EmailMessage):
     """An email message that finds details such as the boundary and the filename with our own code."""
 
@@ -48,7 +57,8 @@ class SafeMessage(email.message.EmailMessage):
         """Return one detail of a header. Python calls this to find the boundary, the charset and the filename."""
         for name, value in self.raw_items():
             if name.lower() == header.lower():
-                return read_parameters(header_text(value)).get(param, [failobj])[0]
+                found = read_parameters(header_text(value)).get(param, [failobj])[0]
+                return failobj if param == "charset" and found is not failobj and not is_charset(found) else found
         return failobj
 
     def file_names(self) -> list[str]:

@@ -74,8 +74,8 @@ text, and no more points for ordinary mailing lists.
   mailing lists, so false alarms on modern newsletters and account notices are probably more common than 2%.
 - All the phishing was sent to one person. A quarter of it shows that person's own domain in the sender's name. Without
   that one sign, the improvement half would have reached 70% instead of 78%.
-- A review after the final measurement led to small fixes, mainly for hidden text and for links that were not read. The final half was not
-  measured again. On the improvement half they changed each result by less than half a point.
+- Reviews after the final measurement led to small fixes, mainly for hidden text and for links that were not read. The
+  final half was not measured again. On the improvement half they changed each result by less than half a point.
 - Similar emails from one campaign can fall in both halves, which makes the result look a little better.
 - The internet check was off, and there was no Hebrew collection to measure.
 
