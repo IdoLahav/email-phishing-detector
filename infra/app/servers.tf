@@ -114,13 +114,14 @@ resource "aws_autoscaling_group" "servers" {
   target_group_arns         = [aws_lb_target_group.servers.arn]
   health_check_type         = "ELB" # asks /health, and not only whether the machine is on
   health_check_grace_period = 600   # seconds for a new server to install everything
-  wait_for_elb_capacity     = 2     # terraform apply ends only when both servers answer
+  wait_for_elb_capacity     = 2     # the first terraform apply ends only when both servers answer
   wait_for_capacity_timeout = "15m"
   launch_template {
     id      = aws_launch_template.server.id
     version = aws_launch_template.server.latest_version
   }
   # New code: start new servers first, and remove the old ones only when the new ones answer.
+  # This goes on for about 12 minutes after terraform apply ends.
   instance_refresh {
     strategy = "Rolling"
     preferences {

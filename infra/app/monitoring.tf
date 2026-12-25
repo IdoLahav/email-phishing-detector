@@ -18,7 +18,7 @@ locals {
       { title = "Disk of each server, %", stat = "Average", metrics = [[{ expression = "SEARCH('{CWAgent,InstanceId,fstype,path} MetricName=\"disk_used_percent\"', 'Average', 60)" }]] },
     ],
     [
-      { title = "3. How many requests arrive?", stat = "Sum", metrics = [concat(["AWS/ApplicationELB", "RequestCount"], local.balancer)] },
+      { title = "3. How many requests reach the servers?", stat = "Sum", metrics = [concat(["AWS/ApplicationELB", "RequestCount"], local.balancer)] },
     ],
     [
       { title = "4. Do they succeed or fail?", stat = "Sum", metrics = [
@@ -29,7 +29,7 @@ locals {
       ] },
       { title = "Time to answer, seconds", stat = "Average", metrics = [
         concat(["AWS/ApplicationELB", "TargetResponseTime"], local.balancer, [{ label = "average" }]),
-        concat(["AWS/ApplicationELB", "TargetResponseTime"], local.balancer, [{ label = "slowest 5%", stat = "p95" }]),
+        concat(["AWS/ApplicationELB", "TargetResponseTime"], local.balancer, [{ label = "95% are faster than", stat = "p95" }]),
       ] },
     ],
     [
@@ -109,7 +109,7 @@ locals {
       of        = { LoadBalancer = aws_lb.main.arn_suffix }
     }
     "busy-servers" = {
-      about     = "The servers used more than 80% of their CPU for 5 minutes."
+      about     = "The two servers together used more than 80% of their CPU, on average, for 5 minutes."
       namespace = "AWS/EC2", metric = "CPUUtilization", stat = "Average"
       compare   = "GreaterThanThreshold", limit = 80, minutes = 5
       of        = { AutoScalingGroupName = aws_autoscaling_group.servers.name }
@@ -136,7 +136,7 @@ resource "aws_cloudwatch_metric_alarm" "alarms" {
   threshold           = each.value.limit
   period              = each.value.minutes * 60
   evaluation_periods  = 1
-  treat_missing_data  = "notBreaching" # no errors means no data
+  treat_missing_data  = each.key == "server-missing" ? "breaching" : "notBreaching" # no errors means no data, but no server also means no data
   alarm_actions       = [local.base.alerts_topic_arn]
   ok_actions          = [local.base.alerts_topic_arn]
   depends_on          = [aws_autoscaling_group.servers] # no alarm while the first servers are being built
