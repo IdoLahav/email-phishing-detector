@@ -1399,3 +1399,15 @@ def test_flagged_sender_is_found_with_an_index(client, database):
     plan = connection.execute("EXPLAIN QUERY PLAN SELECT id FROM scans WHERE sender_address = 'a' AND score >= 60").fetchall()
     connection.close()
     assert "USING" in str(plan) and "INDEX" in str(plan)
+
+
+def test_page_is_shown_and_treats_email_text_as_plain_text(client):
+    with client.get("/") as response:
+        assert response.status_code == 200 and 'type="file"' in response.text
+        for risky in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "http://", "https://"):
+            assert risky not in response.text
+
+
+def test_page_has_a_color_for_every_suspicious_verdict(client):
+    with client.get("/") as response:
+        assert verdict_for(60) in response.text and verdict_for(30) in response.text

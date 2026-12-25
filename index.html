@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phishing email detector</title>
+<link rel="icon" href="data:,">
+<style>
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0 auto; max-width: 1100px; padding: 24px 16px; background: #f4f6f8; color: #1c2733;
+       font: 16px/1.5 "Segoe UI", Arial, sans-serif; overflow-wrap: anywhere; }
+h1 { margin: 0 0 16px; font-size: 24px; }
+h2 { margin: 0 0 8px; font-size: 18px; }
+p { margin: 0; }
+.columns { display: grid; grid-template: "history main" / 3fr 7fr; gap: 16px; align-items: start; }
+main { grid-area: main; display: grid; gap: 16px; }
+aside { grid-area: history; }
+.box { background: #fff; border: 1px solid #d5dce3; border-radius: 8px; padding: 16px; }
+.muted { color: #5a6875; font-size: 14px; }
+
+/* The button and the file field */
+form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; justify-content: space-between; }
+label { font-weight: 600; }
+input { display: block; margin-top: 8px; max-width: 100%; font: inherit; font-weight: 400; }
+button { font: inherit; cursor: pointer; }
+form button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 6px; background: #1f5f99; color: #fff;
+              font-weight: 600; }
+button:disabled { background: #5a6875; cursor: wait; }
+:focus-visible { outline: 3px solid #1f5f99; outline-offset: 2px; }
+
+/* The result */
+.top { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; }
+.score { font-size: 40px; font-weight: 700; line-height: 1; }
+.top h2 { margin: 0; }
+.good { color: #2c7a4b; }
+.warning { color: #a35c00; }
+.bad { color: #b3261e; }
+ul { margin: 12px 0 0; padding: 0; list-style: none; }
+.reason { display: flex; gap: 12px; padding: 8px 0; border-top: 1px solid #e7ebef; }
+.points { flex: 0 0 36px; font-weight: 700; }
+.advice { margin: 12px 0; padding: 12px; border-radius: 6px; background: #fdf3e1; }
+
+/* The history */
+.scan { display: flex; gap: 12px; align-items: center; width: 100%; padding: 8px; border: 0;
+        border-top: 1px solid #e7ebef; background: none; color: inherit; text-align: left; }
+.scan:hover, .scan[aria-current="true"] { background: #e9f0f7; }
+.badge { flex: 0 0 40px; border-radius: 5px; color: #fff; font-weight: 700; text-align: center; }
+.badge.good { background: #2c7a4b; }
+.badge.warning { background: #a35c00; }
+.badge.bad { background: #b3261e; }
+.subject { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 700px) { .columns { grid-template: "main" "history" / 1fr; } }
+</style>
+</head>
+<body>
+<h1>Phishing email detector</h1>
+<div class="columns">
+  <main>
+    <form id="form" class="box">
+      <label>Choose an email file (.eml or .txt, up to 10MB)
+        <input type="file" id="file" accept=".eml,.txt" required>
+      </label>
+      <button id="button">Scan</button>
+    </form>
+    <section id="result" class="box" aria-live="polite">
+      <p class="muted">The result will appear here. Links and attachments in the email are never opened.</p>
+    </section>
+  </main>
+  <aside class="box">
+    <h2>Earlier scans</h2>
+    <div id="history"></div>
+  </aside>
+</div>
+
+<script>
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const NO_ANSWER = "No answer from the server. Check that it is running, then try again.";
+const COLORS = { "Likely phishing": "bad", "Suspicious, worth checking": "warning" };
+const form = document.getElementById("form");
+const fileField = document.getElementById("file");
+const button = document.getElementById("button");
+const resultBox = document.getElementById("result");
+const historyBox = document.getElementById("history");
+let lastRequest = 0;  // a slow answer to an older request must not replace a newer result
+let shownScan = null;
+
+// Create an element. Text is always added as plain text, so code inside an email cannot run here.
+function create(tag, className, ...content) {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.append(...content);
+  return element;
+}
+
+// Create an element for text from an email, which can be in Hebrew or in English.
+function emailText(tag, className, text) {
+  const element = create(tag, className, text);
+  element.dir = "auto";
+  element.style.textAlign = "left";
+  return element;
+}
+
+function colorOf(scan) {
+  return COLORS[scan.verdict] || "good";
+}
+
+// Send a request to the server. Return its answer, or throw an error with a message for the reader.
+async function ask(address, options) {
+  let response, answer;
+  try {
+    response = await fetch(address, options);
+    answer = await response.json();
+  } catch {
+    throw new Error(NO_ANSWER);
+  }
+  if (!response.ok) throw new Error(answer.error);
+  return answer;
+}
+
+function showResult(scan) {
+  const top = create("div", "top",
+    create("span", `score ${colorOf(scan)}`, scan.score),
+    create("div", "",
+      create("h2", colorOf(scan), scan.verdict),
+      create("p", "muted", scan.attack ? `Looks like: ${scan.attack}` : "Score from 0 to 100")));
+  const reasons = scan.signals.map(signal => create("li", "reason",
+    create("span", "points", `+${signal.points}`), create("span", "", signal.reason)));
+  if (!reasons.length) reasons.push(create("li", "reason", "No suspicious signs were found."));
+  resultBox.replaceChildren(top,
+    emailText("p", "", scan.subject || "(no subject)"),
+    emailText("p", "muted", scan.sender || "(no sender)"),
+    create("ul", "", ...reasons),
+    create("p", "advice", create("strong", "", "What to do: "), scan.advice));
+  if (scan.not_checked.length) {
+    resultBox.append(create("p", "muted", `Not checked: ${scan.not_checked.join(", ")}`));
+  }
+}
+
+function markShownScan() {
+  for (const row of historyBox.querySelectorAll(".scan")) {
+    row.setAttribute("aria-current", Number(row.dataset.id) === shownScan);
+  }
+}
+
+// Remove the old result and show a message in its place.
+function showMessage(message, className) {
+  lastRequest++;
+  shownScan = null;
+  markShownScan();
+  resultBox.replaceChildren(create("p", className, message));
+}
+
+// Ask the server for a scan and show it, or show why it failed.
+async function show(message, address, options) {
+  showMessage(message, "muted");
+  const request = lastRequest;
+  try {
+    const scan = await ask(address, options);
+    if (request !== lastRequest) return;
+    shownScan = scan.id;
+    showResult(scan);
+    markShownScan();
+  } catch (error) {
+    if (request === lastRequest) showMessage(error.message, "bad");
+  }
+}
+
+function historyRow(scan) {
+  const time = new Date(scan.created_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+  const row = create("button", "scan",
+    create("span", `badge ${colorOf(scan)}`, scan.score),
+    create("span", "", emailText("span", "subject", scan.subject || "(no subject)"), create("span", "muted", time)));
+  row.dataset.id = scan.id;
+  row.addEventListener("click", () => show("Opening...", `/api/scans/${scan.id}`));
+  return row;
+}
+
+async function loadHistory() {
+  try {
+    const scans = await ask("/api/scans");
+    historyBox.replaceChildren(...scans.map(historyRow));
+    if (!scans.length) historyBox.append(create("p", "muted", "No scans yet."));
+    markShownScan();
+  } catch (error) {
+    historyBox.replaceChildren(create("p", "bad", error.message));
+  }
+}
+
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  const file = fileField.files[0];
+  if (file.size > MAX_FILE_SIZE) {
+    showMessage("The file is larger than 10MB.", "bad");
+    return;
+  }
+  const body = new FormData();
+  body.append("email", file);
+  button.disabled = true;
+  await show("Scanning...", "/api/scan", { method: "POST", body });
+  button.disabled = false;
+  loadHistory();
+});
+
+loadHistory();
+</script>
+</body>
+</html>
