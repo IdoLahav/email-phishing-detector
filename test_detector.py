@@ -1705,3 +1705,8 @@ def test_other_split_words_do_not_cover_the_request(request_first):
 def test_hidden_text_next_to_punctuation_is_ordinary(piece):
     e = parse_email(make_email("a@x.com", html=f"<p>{piece * 5}</p>"))
     assert check_wording(e) == []
+
+
+def test_versions_of_a_text_do_not_form_new_phrases():
+    html = "<div hidden>Preview</div><p>Account news: nothing changed this month, see you soon. To stop these, change</p>"
+    assert check_wording(parse_email(make_email("a@x.com", html=html))) == []

@@ -25,6 +25,7 @@ HIDING_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|(?:font-s
                           re.IGNORECASE)
 MIN_SPLIT_WORDS = 3  # fewer than this can be an accident
 HIDDEN_LEVELS = 3  # how many levels of hidden text inside hidden text are tried, besides the deepest one
+BETWEEN_VERSIONS = "\n" + "x " * 10  # keeps the words of two versions too far apart to form a phrase together
 # Tags that cannot contain text, so hiding them hides nothing.
 EMPTY_TAGS = {"area", "base", "basefont", "bgsound", "br", "col", "embed", "hr", "image", "img", "input", "keygen",
               "link", "meta", "param", "source", "track", "wbr"}
@@ -247,7 +248,7 @@ def read_html(html: str) -> tuple[str, list[Link], bool]:
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
     versions, split_words = read_versions(reader.pieces, levels)
-    return "\n".join(versions), links, split_words >= MIN_SPLIT_WORDS
+    return BETWEEN_VERSIONS.join(versions), links, split_words >= MIN_SPLIT_WORDS
 
 
 def decode_part(part) -> str:
