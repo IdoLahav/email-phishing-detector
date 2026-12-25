@@ -19,9 +19,12 @@ from pathlib import Path
 
 import psycopg
 import pytest
+import redis
+from botocore.exceptions import EndpointConnectionError
 from sqlalchemy import create_engine, event
 
 import app as web
+import cloud
 import detector
 from detector import analyze, names, parsing, sender
 from detector.__main__ import main
@@ -1508,6 +1511,158 @@ def test_servers_that_start_together_create_one_table(postgres_url):
 
     with ThreadPoolExecutor(8) as pool:
         assert list(pool.map(first_answer, range(8))) == [200] * 8
+
+
+class FakeSecrets:
+    """Secrets Manager with prepared answers. The last answer of a secret is repeated."""
+
+    def __init__(self, **answers):
+        self.answers, self.asked = answers, []
+
+    def get_secret_value(self, SecretId):
+        """Return or raise the next answer."""
+        self.asked.append(SecretId)
+        answers = self.answers[SecretId]
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return {"ARN": "arn", "Name": SecretId, "SecretString": json.dumps(answer)}
+
+
+@pytest.fixture
+def connects(monkeypatch):
+    """Replace the connection to Postgres with one that accepts only the password "new"."""
+    attempts = []
+
+    def connect(**options):
+        attempts.append(options)
+        if options["password"] != "new":
+            raise psycopg.OperationalError(f"refused {len(attempts)}")
+        return "connection"
+
+    monkeypatch.setattr(cloud.psycopg, "connect", connect)
+    return attempts
+
+
+def test_database_password_is_read_once(connects):
+    secrets = FakeSecrets(db=[{"username": "u", "password": "new"}])
+    password = cloud.DatabasePassword(secrets, "db", "host.test")
+    assert (password.connect(), password.connect()) == ("connection", "connection")
+    assert secrets.asked == ["db"]
+    assert (connects[0]["host"], connects[0]["user"], connects[0]["sslmode"]) == ("host.test", "u", "verify-full")
+
+
+def test_changed_database_password_is_read_again(connects):
+    secrets = FakeSecrets(db=[{"username": "u", "password": "old"}, {"username": "u", "password": "new"}])
+    password = cloud.DatabasePassword(secrets, "db", "host.test")
+    assert password.connect() == "connection"
+    assert [options["password"] for options in connects] == ["old", "new"]
+    password.connect()
+    assert len(secrets.asked) == 2
+
+
+def test_database_that_is_down_is_not_tried_again(connects):
+    password = cloud.DatabasePassword(FakeSecrets(db=[{"username": "u", "password": "old"}]), "db", "host.test")
+    with pytest.raises(psycopg.OperationalError, match="refused 1"):
+        password.connect()
+    assert len(connects) == 1
+
+
+def test_failed_reading_of_the_password_shows_the_database_error(connects):
+    secrets = FakeSecrets(db=[{"username": "u", "password": "old"}, EndpointConnectionError(endpoint_url="x")])
+    with pytest.raises(psycopg.OperationalError, match="refused 1"):
+        cloud.DatabasePassword(secrets, "db", "host.test").connect()
+
+
+def test_unreadable_database_password_is_a_database_error():
+    secrets = FakeSecrets(db=[EndpointConnectionError(endpoint_url="x")])
+    engine = cloud.connect_database(secrets, "db", "host.test")
+    response = web.create_app(engine, network=False).test_client().get("/api/scans")
+    assert response.status_code == 503
+
+
+class FakeCache:
+    """A cache in the memory, which keeps text like the real one."""
+
+    def __init__(self, error=None):
+        self.kept, self.error = {}, error
+
+    def get(self, name):
+        """Return the kept text or fail."""
+        if self.error:
+            raise self.error
+        return self.kept.get(name, (None, None))[0]
+
+    def set(self, name, value, ex):
+        """Keep a text with its time to live or fail."""
+        if self.error:
+            raise self.error
+        self.kept[name] = (value, ex)
+
+
+def test_cache_keeps_a_date_for_a_day():
+    cache, date = FakeCache(), datetime.datetime(2020, 5, 1, 12, 30, tzinfo=datetime.UTC)
+    dates = cloud.DomainDates(cache)
+    assert dates.get("x.com") is None
+    dates.set("x.com", date)
+    assert dates.get("x.com") == date and dates.get("y.com") is None
+    assert [ex for _, ex in cache.kept.values()] == [86400]
+
+
+@pytest.mark.parametrize("error", [redis.TimeoutError(), redis.ConnectionError(), OSError()])
+def test_broken_cache_is_a_miss(error):
+    dates = cloud.DomainDates(FakeCache(error))
+    assert dates.get("x.com") is None
+    assert dates.set("x.com", datetime.datetime.now(datetime.UTC)) is None
+
+
+@pytest.mark.parametrize("value", ["", "nonsense", "2020-05-01"])
+def test_bad_value_in_the_cache_is_a_miss(value):
+    cache = FakeCache()
+    dates = cloud.DomainDates(cache)
+    dates.set("x.com", datetime.datetime.now(datetime.UTC))
+    cache.kept = {name: (value, ex) for name, (_, ex) in cache.kept.items()}
+    assert dates.get("x.com") is None
+
+
+@pytest.fixture
+def aws(monkeypatch):
+    """Prepare the settings and the secrets of a server on AWS. Nothing is really there."""
+    for name in cloud.SETTINGS:
+        monkeypatch.setenv(name, "127.0.0.1")
+    monkeypatch.setenv("SITE_URL", "https://site.test")
+    monkeypatch.setenv("APP_SECRET_ID", "app")
+    secrets = FakeSecrets(app=[{"username": "team", "password": "right", "api_key": "key"}])
+    monkeypatch.setattr(cloud, "open_secrets", lambda region: secrets)
+    monkeypatch.setattr(sender, "shared_dates", None)
+    return secrets
+
+
+def test_cloud_app_has_a_login_and_a_shared_cache(aws):
+    server = cloud.create_cloud_app().test_client()
+    assert server.get("/health").status_code == 200
+    assert server.get("/").status_code == 401
+    with server.get("/", auth=("team", "right")) as page:
+        assert page.status_code == 200
+    assert isinstance(sender.shared_dates, cloud.DomainDates)
+
+
+@pytest.mark.parametrize("missing", ["SITE_URL", "APP_SECRET_ID", "DATABASE_SECRET_ID", "DATABASE_HOST", "CACHE_HOST", "AWS_REGION"])
+def test_cloud_app_does_not_start_without_its_settings(aws, monkeypatch, missing):
+    monkeypatch.setenv(missing, "")
+    with pytest.raises(RuntimeError, match=missing):
+        cloud.create_cloud_app()
+
+
+@pytest.mark.parametrize("answer", [
+    EndpointConnectionError(endpoint_url="x"), {"username": "team", "password": "zebraword"}, "zebraword",
+    {"username": "team", "password": "", "api_key": "zebraword"}, {"username": "team", "password": "zebraword", "api_key": ""},
+])
+def test_cloud_app_does_not_start_without_a_password(aws, answer):
+    aws.answers["app"] = [answer]
+    with pytest.raises(RuntimeError, match="APP_SECRET_ID") as error:
+        cloud.create_cloud_app()
+    assert "zebraword" not in str(error.value)
 
 
 def test_no_database_connection_is_held_during_the_network_check(database, monkeypatch):
