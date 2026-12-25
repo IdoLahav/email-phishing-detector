@@ -31,6 +31,7 @@ button:disabled { background: #5a6875; cursor: wait; }
 /* The result */
 .top { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; }
 .score { font-size: 40px; font-weight: 700; line-height: 1; }
+.score small { font-size: 16px; }
 .top h2 { margin: 0; }
 .good { color: #2c7a4b; }
 .warning { color: #a35c00; }
@@ -48,6 +49,7 @@ ul { margin: 12px 0 0; padding: 0; list-style: none; }
 .badge.good { background: #2c7a4b; }
 .badge.warning { background: #a35c00; }
 .badge.bad { background: #b3261e; }
+#history[inert] { opacity: 0.5; }
 .subject { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 @media (max-width: 700px) { .columns { grid-template: "main" "history" / 1fr; } }
@@ -120,10 +122,10 @@ async function ask(address, options) {
 
 function showResult(scan) {
   const top = create("div", "top",
-    create("span", `score ${colorOf(scan)}`, scan.score),
+    create("span", `score ${colorOf(scan)}`, scan.score, create("small", "", "/100")),
     create("div", "",
       create("h2", colorOf(scan), scan.verdict),
-      create("p", "muted", scan.attack ? `Looks like: ${scan.attack}` : "Score from 0 to 100")));
+      create("p", "muted", scan.attack ? `Looks like: ${scan.attack}` : "")));
   const reasons = scan.signals.map(signal => create("li", "reason",
     create("span", "points", `+${signal.points}`), create("span", "", signal.reason)));
   if (!reasons.length) reasons.push(create("li", "reason", "No suspicious signs were found."));
@@ -143,7 +145,7 @@ function markShownScan() {
   }
 }
 
-// Remove the old result and show a message in its place.
+// Remove the old result and show a message in its place. Answers that are still on their way become out of date.
 function showMessage(message, className) {
   lastRequest++;
   shownScan = null;
@@ -172,7 +174,11 @@ function historyRow(scan) {
     create("span", `badge ${colorOf(scan)}`, scan.score),
     create("span", "", emailText("span", "subject", scan.subject || "(no subject)"), create("span", "muted", time)));
   row.dataset.id = scan.id;
-  row.addEventListener("click", () => show("Opening...", `/api/scans/${scan.id}`));
+  row.title = scan.verdict;
+  row.addEventListener("click", () => {
+    show("Opening...", `/api/scans/${scan.id}`);
+    resultBox.scrollIntoView({ block: "nearest" });  // in a long history the result can be off the screen
+  });
   return row;
 }
 
@@ -184,6 +190,7 @@ async function loadHistory() {
     markShownScan();
   } catch (error) {
     historyBox.replaceChildren(create("p", "bad", error.message));
+    historyBox.firstChild.role = "alert";
   }
 }
 
@@ -196,9 +203,10 @@ form.addEventListener("submit", async event => {
   }
   const body = new FormData();
   body.append("email", file);
-  button.disabled = true;
+  button.disabled = historyBox.inert = true;  // opening an earlier scan now would hide the outcome of this one
   await show("Scanning...", "/api/scan", { method: "POST", body });
-  button.disabled = false;
+  button.disabled = historyBox.inert = false;
+  button.focus({ preventScroll: true });  // the browser drops the focus from a disabled button
   loadHistory();
 });
 
