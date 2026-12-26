@@ -11,7 +11,7 @@ const PROBLEMS = {
   403: "The address of the detector is wrong. Copy the current address to SITE in the Script Properties.",
   413: TOO_LARGE,
   429: "Too many checks in a short time. Wait a few seconds.",
-  504: "The check took too long and was stopped.",
+  504: "The check took too long. The result may still appear in the history of the site.",
 };
 
 // A problem with a message that is written for the user.

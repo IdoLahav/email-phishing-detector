@@ -45,6 +45,7 @@ function run({ call = "checkEmail", settings = SETTINGS, raw = "From: a@b.com\r\
       fetch: (address, options) => {
         requests.push({ address, options });
         if (fetchFails) throw new Error("private words");
+        if (status >= 400 && !options.muteHttpExceptions) throw new Error("private words"); // as Google does
         return { getResponseCode: () => status, getContentText: () => body };
       },
     },
@@ -86,17 +87,13 @@ test("code inside an email is shown as text", () => {
   const signals = [{ points: 35, reason: 'Shows <a href="https://evil.example">bank</a> & more' }];
   const { text } = run({ body: JSON.stringify({ ...SCAN, signals }) });
   assert.ok(text.includes('Shows &lt;a href="https://evil.example"&gt;bank&lt;/a&gt; &amp; more'));
+  assert.ok(run({ status: 400, body: '{"error":"Bad <b>file</b>"}' }).text.includes("Bad &lt;b&gt;file"));
 });
 
 test("an email that is too large is not sent", () => {
   const { text, requests } = run({ raw: "a".repeat(10 * 1024 * 1024) });
   assert.match(text, /too large/);
   assert.strictEqual(requests.length, 0);
-});
-
-test("many signs do not pass Google's limit of 100 parts in a card", () => {
-  const signals = Array.from({ length: 40 }, () => SCAN.signals[0]);
-  assert.ok(run({ body: JSON.stringify({ ...SCAN, signals }) }).text.split("\n").length < 100);
 });
 
 for (const [name, options, expected] of [

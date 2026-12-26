@@ -148,7 +148,7 @@ flowchart TB
 | Requirement | How it is met |
 |---|---|
 | Availability | Two servers in two data centers. The load balancer sends requests only to healthy ones, and Auto Scaling replaces a server that fails. The database has a copy that takes over by itself |
-| Security | Only the load balancer can be reached from the internet. Each part accepts connections only from the part before it. The disks, the database, the cache and the traffic between the user, the load balancer, the database and the cache are encrypted |
+| Security | Only the load balancer, and the gateway of the Gmail add-on in front of it, can be reached from the internet. Each part accepts connections only from the part before it. The disks, the database, the cache and the traffic between the user, the load balancer, the database and the cache are encrypted |
 | Permissions | The servers have no AWS keys. Their role can read the app's file and its two secrets, write its logs and metrics, and accept a Session Manager connection. There is no SSH |
 | Reliability | All of it is code, so it can be deleted and built again. New code starts new servers first, and removes the old ones only when the new ones answer |
 
@@ -298,7 +298,7 @@ It is a small Google Apps Script project in `gmail-addon/`. It sends the origina
 5. Choose **Deploy > Test deployments > Install**, refresh Gmail, open an email and click the add-on's icon. Google asks for
    permission the first time.
 
-The address and the key change every time the site is built again, so step 4 is repeated.
+The address changes every time `infra/app` is built again, and the key when `infra/base` is, so step 4 is then repeated.
 
 Test it without Google, with Node 20 or newer: `node --test gmail-addon/test.js`.
 
@@ -323,7 +323,8 @@ someone in the middle read the email and the key, or to buy a domain.
 - API Gateway accepts 10MB for a whole request, so an email of almost exactly 10MB is refused.
 - Google hands over the email as text and not as bytes. Emails in UTF-8 arrive unchanged, but Hebrew in an old 8-bit encoding
   such as windows-1255 may be damaged on the way, so its wording may not be recognized. The site does not have this problem.
-- A scan is stopped after 25 seconds, because Google stops an add-on after 30. Only emails that are built to be slow need more.
+- The add-on stops waiting after 25 seconds, because Google stops an add-on after 30. The server still finishes the scan and
+  saves it in the history. Only emails that are built to be slow need more.
 - The sender and the subject of every email that is checked are kept in the history of the site, for everybody who has its
   password.
 

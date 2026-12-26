@@ -1,4 +1,4 @@
-# The only entrance from the internet. It shares the requests between the healthy servers.
+# The only way from the internet to the servers. It shares the requests between the healthy servers.
 resource "aws_lb" "main" {
   name                       = "phishing-detector"
   load_balancer_type         = "application"
