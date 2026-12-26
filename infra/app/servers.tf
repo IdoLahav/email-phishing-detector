@@ -81,7 +81,7 @@ resource "aws_launch_template" "server" {
   vpc_security_group_ids = [local.base.security_group_ids["server"]]
   user_data = base64encode(templatefile("${path.module}/start.sh.tftpl", {
     app_zip            = "s3://${aws_s3_bucket.app.id}/${aws_s3_object.app.key}"
-    site_url           = "https://${local.base.site_name}"
+    site_url           = "https://${aws_lb.main.dns_name}"
     app_secret_id      = local.base.app_secret_arn
     database_secret_id = local.base.database_secret_arn
     database_host      = local.base.database_host

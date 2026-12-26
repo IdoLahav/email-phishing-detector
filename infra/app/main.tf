@@ -4,6 +4,7 @@ terraform {
   required_providers {
     aws     = { source = "hashicorp/aws", version = "~> 6.23" }
     archive = { source = "hashicorp/archive", version = "~> 2.7" }
+    tls     = { source = "hashicorp/tls", version = "~> 4.0" }
   }
 }
 
@@ -40,5 +41,5 @@ resource "aws_route" "way_out" {
 }
 
 output "site_url" {
-  value = "https://${local.base.site_name}"
+  value = "https://${aws_lb.main.dns_name}"
 }
