@@ -48,7 +48,8 @@ resource "tls_self_signed_cert" "site" {
   private_key_pem       = tls_private_key.site.private_key_pem
   validity_period_hours = 90 * 24
   dns_names             = [aws_lb.main.dns_name]
-  allowed_uses          = ["digital_signature", "server_auth"]
+  is_ca_certificate     = true # we are the signer, and API Gateway wants to see that
+  allowed_uses          = ["digital_signature", "server_auth", "cert_signing"]
   subject { common_name = aws_lb.main.dns_name }
 }
 
