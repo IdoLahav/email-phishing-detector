@@ -3,7 +3,8 @@
 Reads an email file, gives it a score from 0 to 100, and explains every point: what looks suspicious, which known attack
 it fits, and what to do. It runs as a script or as a small web page with a history of scans.
 
-This file has two parts: [the detector](#run-it) and [the deployment on AWS](#on-aws) with Terraform.
+This file has three parts: [the detector](#run-it), [the deployment on AWS](#on-aws) with Terraform, and
+[the Gmail add-on](#gmail-add-on).
 
 | Score | Verdict |
 |---|---|
@@ -139,6 +140,7 @@ flowchart TB
         s1 & s2 --> cache[(ElastiCache<br>age of domains)]
         s1 & s2 -- "way out only" --> nat[NAT Gateway]
     end
+    gmail([Gmail add-on]) -- "HTTPS, key" --> gw[API Gateway<br>only scans] --> lb
     s1 & s2 -. "logs and metrics" .-> cw[CloudWatch<br>dashboard and alarms]
     cw -. email .-> owner([Owner])
 ```
@@ -169,7 +171,8 @@ Manager, in the secret `phishing-detector-login`.
 There are two folders because the database takes 13 minutes to build and the cache takes 11:
 
 - `infra/base` is built before the demo: the network, RDS, ElastiCache, the secrets, the alert email and the budget.
-- `infra/app` is built during the demo: the load balancer, the servers, the NAT Gateway, the permissions and the monitoring.
+- `infra/app` is built during the demo: the load balancer, the servers, the NAT Gateway, the permissions, the monitoring
+  and the entrance of the Gmail add-on.
 
 Good to know:
 
@@ -267,8 +270,62 @@ passes $20 in a month, before credits.
 - One password for everybody. Personal users would need a service such as Cognito.
 - The app uses the main user of the database. A user with fewer permissions would be better.
 - The traffic between the load balancer and the servers is not encrypted. It stays inside the private network.
-- The add-on for Gmail was not built. The app already has a separate key for it, which can only scan.
-- Nothing limits how many requests one visitor can send. AWS WAF does it, for an extra price.
+- Nothing limits how many requests one visitor of the site can send. AWS WAF does it, for an extra price. The entrance of
+  the Gmail add-on has a limit.
+
+## Gmail add-on
+
+Open an email in Gmail, open the panel of the add-on and click **Check this email**. The panel shows the score, the
+reasons, what to do and what was not checked.
+
+![The panel of the add-on](docs/screenshots/gmail.png)
+
+This is a test email in Hebrew that we sent to ourselves. The link says google.com because the program that sent it passed
+the link through Google. The add-on was tested on 26 December 2026 on real newsletters in Hebrew, on an email with an
+attachment, and with a wrong address of the site.
+
+It is a small Google Apps Script project in `gmail-addon/`. It sends the original email, with all its headers, to the same
+`POST /api/scan` that the page uses. It is installed only for its owner, as a test deployment, and is not in Google's store.
+
+### Install it
+
+1. Build the site on AWS. `terraform -chdir=infra/app output gmail_url` prints the address for the add-on.
+2. Sign in to Google, create a project in [Apps Script](https://script.google.com/home/projects/create), and turn on
+   **Project Settings > Show "appsscript.json" manifest file in editor**.
+3. Copy `Code.gs` and `appsscript.json` from `gmail-addon/` into the project, and save.
+4. In **Project Settings > Script Properties** add `SITE`, the address from step 1, and `API_KEY`, the value of `api_key` in
+   the secret `phishing-detector-login`.
+5. Choose **Deploy > Test deployments > Install**, refresh Gmail, open an email and click the add-on's icon. Google asks for
+   permission the first time.
+
+The address and the key change every time the site is built again, so step 4 is repeated.
+
+Test it without Google, with Node 20 or newer: `node --test gmail-addon/test.js`.
+
+### How it reaches the site
+
+Google's servers refuse a certificate that we signed ourselves. API Gateway has a free address with a trusted certificate, so
+it stands between Google and the load balancer. It passes on only `POST /api/scan`, at 2 requests per second on average, and
+the app still asks for the key. The other options were to turn off the check of the certificate in the add-on, which would let
+someone in the middle read the email and the key, or to buy a domain.
+
+### Security
+
+- **The narrowest permission.** The add-on can read only the email that is open, and only after a click.
+- **The key is not in the code or in Git.** It can only scan: it cannot open the page or the history.
+- **The text of the email is hostile.** The panel shows it as plain text, and errors never include it.
+
+### Limits of the add-on
+
+- API Gateway encrypts the way to the load balancer and checks the name in the certificate, but not who signed it. AWS says
+  that this raises the risk of someone in the middle. Both ends are inside AWS, so the risk here is small. With a domain it
+  would disappear.
+- API Gateway accepts 10MB for a whole request, so an email of almost exactly 10MB is refused.
+- Google hands over the email as text and not as bytes. Emails in UTF-8 arrive unchanged, but Hebrew in an old 8-bit encoding
+  such as windows-1255 may be damaged on the way, so its wording may not be recognized. The site does not have this problem.
+- A scan is stopped after 25 seconds, because Google stops an add-on after 30. Only emails that are built to be slow need more.
+- The sender and the subject of every email that is checked are kept in the history of the site, for everybody who has its
+  password.
 
 ## Files
 
@@ -281,6 +338,7 @@ evaluate.py        the measurement
 test_detector.py   the tests
 data/              known organizations and their real domains
 samples/           six example emails, written for this project
+gmail-addon/       the Gmail add-on: its code, its settings and its tests
 infra/base/        Terraform: what is built ahead
 infra/app/         Terraform: what is built in the demo
 docs/screenshots/  pictures of the running system
