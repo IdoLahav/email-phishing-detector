@@ -221,10 +221,10 @@ One CloudWatch dashboard, `phishing-detector`, in the order of the questions:
 
 ![The charts of the dashboard](docs/screenshots/dashboard.png)
 
-These are the charts of the dashboard with real data. At 12:56 new code was released: two new servers joined, and at 13:06
-the old ones left. The last row is the database and the cache. Five alarms send an email: a missing server, errors of the app, no answer from
-the servers, busy CPUs, and a database that is almost full. The first one also sends an email right after a build, until
-both servers are counted.
+These are the charts of the dashboard with real data. At 12:56 new code was released: two new servers joined, and at
+13:06 the old ones left. The last row is the database and the cache. Five alarms send an email: a missing server, errors
+of the app, no answer from the servers, busy CPUs, and a database that is almost full. The first one also sends an email
+right after a build, until both servers are counted.
 
 The access log holds the time, address, result and duration of each request. Passwords, keys and the text of emails are
 never written to a log.
