@@ -771,16 +771,18 @@ def rdap(monkeypatch):
     class FakeRdap:
         answer = None
         requests = []
+        names = []
 
-    def fake_urlopen(url, timeout):
+    def fake_urlopen(request, timeout):
         """Return or raise the prepared answer."""
-        fake.requests.append((url, timeout))
+        fake.requests.append((request.full_url, timeout))
+        fake.names.append(request.get_header("User-agent"))
         if isinstance(fake.answer, Exception):
             raise fake.answer
         return io.BytesIO(fake.answer)
 
     fake = FakeRdap()
-    fake.requests = []
+    fake.requests, fake.names = [], []
     sender.ask_registry_once.cache_clear()
     monkeypatch.setattr(sender, "urlopen", fake_urlopen)
     yield fake
@@ -798,6 +800,12 @@ def test_domain_age_is_read_and_remembered(rdap):
     rdap.answer = registered_days_ago(5)
     assert (domain_age_days("new.com"), domain_age_days("new.com")) == (5, 5)
     assert rdap.requests == [("https://rdap.org/domain/new.com", 3)]
+
+
+def test_registry_is_asked_with_our_own_name(rdap):
+    rdap.answer = registered_days_ago(5)
+    domain_age_days("new.org")
+    assert rdap.names == ["rdap-client/1.0"]  # the registry of .org refuses the default name of Python
 
 
 @pytest.mark.parametrize("answer", [

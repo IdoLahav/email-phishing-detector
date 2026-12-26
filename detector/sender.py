@@ -7,7 +7,7 @@ import unicodedata
 from concurrent.futures import Future
 from datetime import datetime, timezone
 from http.client import HTTPException
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from detector.headers import remove_invisible
 from detector.names import (LONGEST_ORG_NAME, ORG_DOMAINS, ORG_NAMES_IN_TEXT, extract_domain, find_impersonated_org,
@@ -152,7 +152,9 @@ def check_sender(email: Email) -> list[Signal]:
 
 def ask_registry(domain: str) -> datetime:
     """Ask the public registry (RDAP) when a domain was registered. Raises an error if unknown."""
-    with urlopen(f"https://rdap.org/domain/{domain}", timeout=3) as answer:
+    # The registry of .org refuses the name that Python sends by default.
+    request = Request(f"https://rdap.org/domain/{domain}", headers={"User-Agent": "rdap-client/1.0"})
+    with urlopen(request, timeout=3) as answer:
         events = json.loads(answer.read(1_000_000))["events"]
     text = next(event["eventDate"] for event in events if event["eventAction"] == "registration")
     date = datetime.fromisoformat(text)
