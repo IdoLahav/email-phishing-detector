@@ -3,6 +3,8 @@
 Reads an email file, gives it a score from 0 to 100, and explains every point: what looks suspicious, which known attack
 it fits, and what to do. It runs as a script or as a small web page with a history of scans.
 
+This file has two parts: [the detector](#run-it) and [the deployment on AWS](#on-aws) with Terraform.
+
 | Score | Verdict |
 |---|---|
 | 0-29 | No significant suspicion found |
@@ -102,7 +104,7 @@ These are real malicious emails. Do not open their links or attachments.
   plain text.
 - **Privacy.** The body and the attachments are never saved or logged; a reason can quote a few words. Only the name of
   the sender's domain leaves the computer, for the age check.
-- **Flask and SQLite.** The server is small, and SQLite needs no installation. `DATABASE_URL` selects another database.
+- **Flask and SQLite.** The server is small, and SQLite needs no installation. On AWS the history is in Postgres.
 
 ## Limits
 
@@ -115,21 +117,171 @@ These are real malicious emails. Do not open their links or attachments.
 - Mail security services such as Microsoft Safe Links rewrite links. The tool sees only the service's address, so it can
   report a mismatch that is not real, or miss where the link really leads.
 - In a forwarded email, the text, links and files are checked, but not its original sender.
+- The age of a domain is unknown when its registry does not publish it, as with `.io`, or refuses many questions in a row.
+  The result then says "Domain age" was not checked.
 - QR codes, text inside images, and links inside PDF files are not read.
 - An attack sent from a real account that was broken into, or through a real service such as PayPal, shows few signs.
-- The page has no login. Run it only on your own computer until one is added.
+- `python app.py` has no login, so it answers only on your own computer. The version on AWS asks for a password.
 - Ordinary emails take a small part of a second, and 10MB of plain text takes 1 to 3 seconds. A 10MB email that is built
   to be slow, with many levels of hidden text or more than 100,000 links, can take 15 to 40 seconds and 1GB of memory.
+
+## On AWS
+
+![The site on AWS](docs/screenshots/site.png)
+
+```mermaid
+flowchart TB
+    user([User]) -- "HTTPS, password" --> lb[Application Load Balancer<br>public subnets]
+    subgraph vpc [VPC, two data centers]
+        lb --> s1[EC2 t3.small<br>data center A, private]
+        lb --> s2[EC2 t3.small<br>data center B, private]
+        s1 & s2 --> db[(RDS Postgres<br>with a copy in the other data center)]
+        s1 & s2 --> cache[(ElastiCache<br>age of domains)]
+        s1 & s2 -- "way out only" --> nat[NAT Gateway]
+    end
+    s1 & s2 -. "logs and metrics" .-> cw[CloudWatch<br>dashboard and alarms]
+    cw -. email .-> owner([Owner])
+```
+
+| Requirement | How it is met |
+|---|---|
+| Availability | Two servers in two data centers. The load balancer sends requests only to healthy ones, and Auto Scaling replaces a server that fails. The database has a copy that takes over by itself |
+| Security | Only the load balancer can be reached from the internet. Each part accepts connections only from the part before it. The disks, the database, the cache and the traffic between the user, the load balancer, the database and the cache are encrypted |
+| Permissions | The servers have no AWS keys. Their role can read the app's file and its two secrets, write its logs and metrics, and accept a Session Manager connection. There is no SSH |
+| Reliability | All of it is code, so it can be deleted and built again. New code starts new servers first, and removes the old ones only when the new ones answer |
+
+### Build it
+
+Terraform 1.11 or newer and AWS CLI 2 with `aws login` are needed. The profile is called `phishing-detector`.
+
+```powershell
+aws login --profile phishing-detector
+Copy-Item infra\base\terraform.tfvars.example infra\base\terraform.tfvars   # then write your email address in it
+terraform -chdir=infra/base init
+terraform -chdir=infra/base apply     # about 14 minutes
+terraform -chdir=infra/app init
+terraform -chdir=infra/app apply      # about 5 minutes, prints the address of the site
+```
+
+Click the link in the email from AWS, or no alarm will arrive. The username and the password of the site are in Secrets
+Manager, in the secret `phishing-detector-login`.
+
+There are two folders because the database takes 13 minutes to build and the cache takes 11:
+
+- `infra/base` is built before the demo: the network, RDS, ElastiCache, the secrets, the alert email and the budget.
+- `infra/app` is built during the demo: the load balancer, the servers, the NAT Gateway, the permissions and the monitoring.
+
+Good to know:
+
+- **The browser shows a warning.** The site uses the free address of the load balancer, and only the owner of a domain can
+  get a trusted certificate. So Terraform signs one itself. The traffic is encrypted, but the browser cannot tell who runs
+  the site. With a domain, only the certificate and the address in `infra/app` would change.
+- Log in again before every build. With a login that was 12 hours old, only the HTTPS listener failed, with
+  "Access denied to certificate".
+- In a new AWS account the first `apply` of `infra/app` can fail once, because AWS is still creating the role of Auto
+  Scaling. Run it again.
+- Read the plan before you approve it. When Amazon publishes a new image of Linux, the plan also replaces the servers.
+- After a change of code, `apply` ends before the change does. The servers are replaced during the next 12 minutes.
+  If the new code never answers, the old servers stay, so check that it ended with `Successful`, and otherwise apply the
+  old code again:
+
+  ```powershell
+  aws autoscaling describe-instance-refreshes --auto-scaling-group-name phishing-detector --profile phishing-detector --region eu-north-1 --query "InstanceRefreshes[0].Status"
+  ```
+
+- The Terraform state is only on the computer that built it, and Git ignores it, because it holds the private key of the
+  certificate. The passwords are not in it. A team would keep it encrypted in S3, with a lock.
+
+### Delete it
+
+In this order, because `app` is built on `base`:
+
+```powershell
+terraform -chdir=infra/app destroy
+terraform -chdir=infra/base destroy
+aws resourcegroupstaggingapi get-resources --tag-filters Key=Project,Values=phishing-detector --profile phishing-detector --region eu-north-1
+```
+
+The last line lists what is left. Things that were deleted can stay in this list for a while.
+
+All of it is really deleted, including the history and the secrets. A real system would keep a last backup and protect the
+database from deletion.
+
+### Monitoring
+
+One CloudWatch dashboard, `phishing-detector`, in the order of the questions:
+
+| Question | Where to look |
+|---|---|
+| Are the servers healthy? | Healthy and unhealthy servers, as the load balancer sees them |
+| How much CPU and other resources do they use? | CPU, memory and disk of each server |
+| How many requests arrive? | Requests per minute at the load balancer |
+| Do they succeed or fail? | Answers by type (2xx, 4xx, 5xx) and the time to answer |
+| Where are the logs? | Links to three log groups, and the newest errors of the app |
+
+![The charts of the dashboard](docs/screenshots/dashboard.png)
+
+These are the charts of the dashboard with real data. At 12:56 new code was released: two new servers joined, and at 13:06
+the old ones left. The last row is the database and the cache. Five alarms send an email: a missing server, errors of the app, no answer from
+the servers, busy CPUs, and a database that is almost full. The first one also sends an email right after a build, until
+both servers are counted.
+
+The access log holds the time, address, result and duration of each request. Passwords, keys and the text of emails are
+never written to a log.
+
+### What happens when something fails
+
+All three were tested on the running system, on 26 December 2026:
+
+| Test | Result |
+|---|---|
+| A server was terminated, at 1 request per second | 8 of 191 requests failed, all in the first 20 seconds. The replacement was working after 3 minutes, without any action. The alarm arrived after 3 minutes |
+| The database was forced to move to its copy, at 5 requests per second | Scans and the history answered "try again" for 16 seconds. The page itself never failed. No scan was lost |
+| New code was released twice, at 1 request per second | 1,428 requests, none failed. Each time took 12 minutes |
+
+![The two tests on the dashboard](docs/screenshots/failures.png)
+
+If the cache fails, the site works and only the age check is slower. The NAT Gateway is a single one: if its data center
+fails, the server in the other one keeps answering without the age check, but no new server can be installed until it is
+back. A second one costs about $0.05 per hour.
+
+### Performance
+
+- ElastiCache remembers the age of a domain for 24 hours, for both servers. In 19 real domains the median time of a scan
+  fell from 0.59 to 0.39 seconds, including the way from Israel to Stockholm. It also protects the site from the public
+  registry, which refuses many questions in a row.
+- The slowest email we could build, 10MB, takes 27 seconds on a `t3.small`. The load balancer waits up to 75.
+- The number of servers is fixed at two. For more traffic, raise `max_size` and add a scaling rule by CPU.
+
+### Cost
+
+About $0.19 per hour, or $4.50 per day, when everything is running, at the prices of Stockholm (`eu-north-1`) in December
+2026. NAT Gateway $0.051, two servers $0.043, RDS $0.040, load balancer $0.034, ElastiCache $0.016. `infra/base` alone is
+about $1.40 per day, so `infra/app` was deleted at the end of every working day. A budget sends an email when the use
+passes $20 in a month, before credits.
+
+### Known limits of the deployment
+
+- A new server installs its libraries from the internet, so it cannot start while PyPI is down. A real system would prepare
+  a machine image in advance, with every library at a fixed version.
+- One password for everybody. Personal users would need a service such as Cognito.
+- The app uses the main user of the database. A user with fewer permissions would be better.
+- The traffic between the load balancer and the servers is not encrypted. It stays inside the private network.
+- The add-on for Gmail was not built. The app already has a separate key for it, which can only scan.
+- Nothing limits how many requests one visitor can send. AWS WAF does it, for an extra price.
 
 ## Files
 
 ```
 detector/          the detector, one file for each check
 app.py             the web server and the history
+cloud.py           connects the web server to AWS: secrets, Postgres and the cache
 index.html         the page
 evaluate.py        the measurement
 test_detector.py   the tests
 data/              known organizations and their real domains
 samples/           six example emails, written for this project
-docs/              the design and the work plan
+infra/base/        Terraform: what is built ahead
+infra/app/         Terraform: what is built in the demo
+docs/screenshots/  pictures of the running system
 ```
