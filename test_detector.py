@@ -1406,11 +1406,44 @@ def test_same_file_gets_the_same_score(client):
     assert (first["score"], first["signals"]) == (second["score"], second["signals"])
 
 
-def test_email_body_is_not_saved(sqlite_client, database):
-    scan(sqlite_client, make_email("a@x.com", subject="Shown", body="zebraword", attachments=[("a.txt", b"lionword")]))
-    saved = database.read_bytes()
-    assert b"Shown" in saved
-    assert b"zebraword" not in saved and b"lionword" not in saved
+def test_message_is_saved_without_the_attachments(sqlite_client, database):
+    saved = scan(sqlite_client, make_email("a@x.com", body="zebraword", attachments=[("a.txt", b"lionword")])).json
+    assert saved["body"] == "zebraword" and "body" not in sqlite_client.get("/api/scans").json[0]
+    assert sqlite_client.get(f"/api/scans/{saved['id']}").json["body"] == "zebraword"
+    assert b"zebraword" in database.read_bytes() and b"lionword" not in database.read_bytes()
+
+
+def test_same_email_is_recognized(client):
+    first = scan(client, FLAGGED).json
+    scan(client, make_email("dana@z.com"))
+    pasted = scan_pasted(client, FLAGGED.decode())  # the same email, with other line ends
+    third = scan(client, FLAGGED).json
+    assert first["scanned_before"] is None
+    assert pasted["scanned_before"] == {"count": 1, "score": first["score"], "verdict": first["verdict"]}
+    assert third["scanned_before"]["count"] == 2 and third["score"] == first["score"]
+    assert client.get(f"/api/scans/{third['id']}").json == third
+
+
+@pytest.mark.parametrize("html, shown", [
+    ("<p>Hello  Dana,</p><p>Your\nbill</p>", "Hello Dana,\n\nYour bill"),
+    ('<a href="https://evil.example/x">bank.co.il</a> now', "bank.co.il [evil.example] now"),
+    ('Hi<span style="display:none">secret</span> there', "Hi there"),
+    ("<style>p {}</style><script>x()</script>a<br>b", "a\nb"),
+    ("&lt;b&gt;x&lt;/b&gt;", "<b>x</b>"),
+])
+def test_message_is_shown_as_a_reader_sees_it(html, shown):
+    assert analyze(make_email("a@x.com", html=html), network=False).body == shown
+
+
+def test_message_prefers_the_html_like_mail_programs():
+    raw = (b'From: a@x.com\r\nContent-Type: multipart/alternative; boundary="b"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain'
+           b"\r\n--b\r\nContent-Type: text/html\r\n\r\n<b>page</b>\r\n--b--")
+    assert analyze(raw, network=False).body == "page"
+
+
+def test_long_or_strange_message_can_be_saved():
+    body = analyze(make_email("a@x.com", body="a\u202eb\u200bc\x07 " + "word " * 10_000), network=False).body
+    assert body.startswith("abc word") and body.endswith("[The rest is not shown.]") and len(body) < 21_000
 
 
 def test_hostile_sender_and_subject_are_saved(client):
@@ -1434,16 +1467,18 @@ def test_health(sqlite_client, database):
 @pytest.fixture
 def private(database):
     """Return a client of a server that has a login."""
-    login = web.Login("team", "right", "key", "https://site.test")
+    login = web.Login("team", "right", "key")
     return web.create_app(f"sqlite:///{database}", network=False, login=login).test_client()
 
 
 def test_site_needs_the_password(private):
     assert private.get("/health").status_code == 200
-    for path in ("/", "/api/scans", "/api/scans/1", "/health/database", "/nothing"):
+    for path in ("/api/scans", "/api/scans/1", "/health/database", "/nothing"):
         refused = private.get(path)
         assert refused.status_code == 401 and refused.json["error"]
-        assert refused.headers["WWW-Authenticate"].startswith("Basic")
+        assert "WWW-Authenticate" not in refused.headers  # the page asks for the password, and not the browser
+    with private.get("/") as page:  # the page itself holds nothing secret, and has the login form
+        assert page.status_code == 200 and 'type="password"' in page.text
     for wrong in (("team", "wrong"), ("other", "right"), ("", "")):
         assert private.get("/api/scans", auth=wrong).status_code == 401
     assert private.get("/api/scans", auth=("team", "right")).status_code == 200
@@ -1458,21 +1493,23 @@ def test_malformed_login_is_refused(private, value):
 def test_api_key_only_scans(private):
     key = {"Authorization": "Bearer key"}
     assert private.post("/api/scan", headers=key).status_code == 400  # allowed in, but there is no file
-    for path in ("/", "/api/scan", "/api/scans", "/api/scans/1", "/health/database"):
+    for path in ("/api/scan", "/api/scans", "/api/scans/1", "/health/database"):
         assert private.get(path, headers=key).status_code == 401
 
 
-@pytest.mark.parametrize("origin, status", [("https://site.test", 400), (None, 400), ("https://evil.test", 403),
-                                            ("http://site.test", 403), ("null", 403)])
-def test_other_sites_cannot_scan(private, origin, status):
-    headers = {"Origin": origin} if origin else {}
-    assert private.post("/api/scan", auth=("team", "right"), headers=headers).status_code == status
+def test_other_sites_cannot_use_the_login(private):
+    # A browser asks first before another site may send a password, and it must not be told yes.
+    headers = {"Origin": "https://evil.test", "Access-Control-Request-Method": "POST",
+               "Access-Control-Request-Headers": "authorization"}
+    answer = private.options("/api/scan", headers=headers)
+    assert not [name for name in answer.headers.keys() if name.lower().startswith("access-control")]
 
 
 def test_without_a_login_only_this_computer_is_answered(client):
     assert client.get("/api/scans").status_code == 200
     refused = client.get("/api/scans", environ_base={"REMOTE_ADDR": "10.0.0.5"})
     assert refused.status_code == 403 and refused.json["error"]
+    assert client.get("/", environ_base={"REMOTE_ADDR": "10.0.0.5"}).status_code == 403
     assert client.get("/health", environ_base={"REMOTE_ADDR": "10.0.0.5"}).status_code == 200
 
 
@@ -1657,7 +1694,6 @@ def aws(monkeypatch):
     """Prepare the settings and the secrets of a server on AWS. Nothing is really there."""
     for name in cloud.SETTINGS:
         monkeypatch.setenv(name, "127.0.0.1")
-    monkeypatch.setenv("SITE_URL", "https://site.test")
     monkeypatch.setenv("APP_SECRET_ID", "app")
     secrets = FakeSecrets(app=[{"username": "team", "password": "right", "api_key": "key"}])
     monkeypatch.setattr(cloud, "open_secrets", lambda region: secrets)
@@ -1668,13 +1704,12 @@ def aws(monkeypatch):
 def test_cloud_app_has_a_login_and_a_shared_cache(aws):
     server = cloud.create_cloud_app().test_client()
     assert server.get("/health").status_code == 200
-    assert server.get("/").status_code == 401
-    with server.get("/", auth=("team", "right")) as page:
-        assert page.status_code == 200
+    assert server.get("/api/scans").status_code == 401
+    assert server.get("/nothing", auth=("team", "right")).status_code == 404  # let in, and there is no such page
     assert isinstance(sender.shared_dates, cloud.DomainDates)
 
 
-@pytest.mark.parametrize("missing", ["SITE_URL", "APP_SECRET_ID", "DATABASE_SECRET_ID", "DATABASE_HOST", "CACHE_HOST", "AWS_REGION"])
+@pytest.mark.parametrize("missing", ["APP_SECRET_ID", "DATABASE_SECRET_ID", "DATABASE_HOST", "CACHE_HOST", "AWS_REGION"])
 def test_cloud_app_does_not_start_without_its_settings(aws, monkeypatch, missing):
     monkeypatch.setenv(missing, "")
     with pytest.raises(RuntimeError, match=missing):
@@ -1722,6 +1757,39 @@ def test_page_has_a_color_for_every_suspicious_verdict(client):
 def read_sample(name):
     """Return the bytes of a sample email."""
     return (names.DATA_DIR.parent / "samples" / f"{name}.eml").read_bytes()
+
+
+def test_page_takes_a_dropped_file_and_pasted_text(client):
+    with client.get("/") as response:
+        page = response.text
+    assert "<textarea" in page and '"pasted.txt"' in page
+    assert '"dragover"' in page and '"drop"' in page
+    # One button for a file and for text, and one place that checks them and sends them.
+    assert page.count('id="button"') == 1 and page.count('"api/scan"') == 1 and page.count("problemOf(") == 3
+
+
+def test_page_checks_the_type_and_the_size_like_the_server(client):
+    with client.get("/") as response:
+        assert 'accept=".eml,.txt"' in response.text and "(eml|txt)$/i" in response.text
+        assert web.TOO_LARGE in response.text
+
+
+def scan_pasted(client, text):
+    """Send text the way the page does: as a small text file, with the line ends of a text box."""
+    raw = text.replace("\r\n", "\n").encode()
+    return client.post("/api/scan", data={"email": (io.BytesIO(raw), "pasted.txt")}).json
+
+
+def test_pasted_source_is_checked_as_a_full_email(client):
+    raw = read_sample("hebrew_bank")
+    pasted, whole = scan_pasted(client, raw.decode()), analyze(raw, network=False)
+    assert (pasted["score"], pasted["sender"], pasted["subject"]) == (whole.score, whole.sender, whole.subject)
+    assert "Sender" not in pasted["not_checked"]
+
+
+def test_pasted_text_is_checked_as_text_only(client):
+    result = scan_pasted(client, "Hello Dana,\nThe meeting moved to three o'clock.")
+    assert result["sender"] == "" and {"Sender", "Attachments"} <= set(result["not_checked"])
 
 
 def test_evaluate_counts_what_was_caught():

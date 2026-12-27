@@ -19,14 +19,15 @@ class Problem extends Error {}
 
 // Google calls this when an email is opened. Nothing is read or sent yet.
 function onEmailOpen() {
-  return buildCard(["Sends this email to your detector. Links and attachments are never opened."], "Check this email");
+  return buildCard(["Sends this email to your detector, which keeps its text in the history. Links and attachments are never opened."],
+    "Scan this email");
 }
 
 // Google calls this when the button is clicked.
 function checkEmail(event) {
   let card;
   try {
-    card = buildCard(describe(scan(readEmail(event))), "Check again");
+    card = buildCard(describe(scan(readEmail(event))), "Scan again");
   } catch (error) {
     card = buildCard([escapeHtml(error instanceof Problem ? error.message : "Something went wrong.")], "Try again");
   }
@@ -82,6 +83,11 @@ function describe(result) {
     reasons.join("<br><br>") || "No suspicious signs were found.",
     `<b>What to do:</b> ${escapeHtml(result.advice)}`,
   ];
+  if (result.scanned_before) {
+    const { count, score, verdict } = result.scanned_before;
+    const times = count === 1 ? "once" : `${count} times`;
+    paragraphs.splice(1, 0, escapeHtml(`This email was scanned ${times} before. Last result: ${score}/100, ${verdict}.`));
+  }
   if (result.attack) paragraphs.splice(1, 0, `Looks like: ${escapeHtml(result.attack)}`);
   if (result.not_checked.length) paragraphs.push(`<b>Not checked:</b> ${escapeHtml(result.not_checked.join(", "))}`);
   return paragraphs;

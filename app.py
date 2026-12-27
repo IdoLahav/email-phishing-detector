@@ -8,10 +8,9 @@ import traceback
 from dataclasses import dataclass
 
 from flask import Flask, abort, jsonify, request, send_from_directory
-from sqlalchemy import JSON, Engine, Index, Text, create_engine, select, text
+from sqlalchemy import JSON, Engine, Index, Text, create_engine, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
-from werkzeug.datastructures import WWWAuthenticate
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, defer, mapped_column
 from werkzeug.exceptions import HTTPException, Unauthorized
 
 from detector import analyze
@@ -30,7 +29,7 @@ class Base(DeclarativeBase):
 
 
 class Scan(Base):
-    """One scan in the history. The body of the email and its attachments are never saved."""
+    """One scan in the history. The text of the email is saved inside the result, but its attachments never are."""
     __tablename__ = "scans"
     id: Mapped[int] = mapped_column(primary_key=True)
     created_at: Mapped[datetime.datetime]  # always UTC
@@ -41,7 +40,7 @@ class Scan(Base):
     score: Mapped[int]
     verdict: Mapped[str] = mapped_column(Text)
     result: Mapped[dict] = mapped_column(JSON)
-    __table_args__ = (Index("flagged_senders", "sender_address", "score"),)
+    __table_args__ = (Index("flagged_senders", "sender_address", "score"), Index("same_email", "file_hash"))
 
     def summary(self) -> dict:
         """Return the scan as one row of the history list."""
@@ -59,7 +58,6 @@ class Login:
     username: str
     password: str
     api_key: str
-    site: str  # the address of the site, without a final slash
 
 
 def same(first: str, second: str) -> bool:
@@ -75,6 +73,8 @@ def check_login(login: Login | None) -> None:
         if not ipaddress.ip_address(request.remote_addr or "0.0.0.0").is_loopback:
             abort(403, "This server has no password, so it only answers its own computer.")
         return
+    if request.endpoint == "page":  # it holds nothing secret, and it has the login form
+        return
     try:
         sent = request.authorization
     except ValueError:  # letters that are not ASCII
@@ -83,11 +83,9 @@ def check_login(login: Login | None) -> None:
     has_password = sent and sent.type == "basic" and same(f"{sent.username}:{sent.password}",
                                                           f"{login.username}:{login.password}")
     if not has_password and not (has_key and request.endpoint == "scan"):
-        raise Unauthorized("Enter the username and the password.",
-                           www_authenticate=WWWAuthenticate("basic", {"realm": "Phishing detector"}))
-    # A browser adds the password by itself, also to a form that another site sends here.
-    if request.method == "POST" and request.headers.get("Origin", login.site) != login.site:
-        abort(403, "This request came from another site.")
+        # Without the header WWW-Authenticate, so that the page asks for the password and not the browser. The browser
+        # then never adds the password by itself, and another site cannot use it.
+        raise Unauthorized("Enter the username and the password.")
 
 
 def read_upload() -> bytes:
@@ -116,6 +114,17 @@ def was_flagged(engine, address: str, file_hash: str) -> bool:
                                   Scan.file_hash != file_hash).limit(1)
     with Session(engine) as session:
         return session.scalar(query) is not None
+
+
+def scanned_before(engine, file_hash: str) -> dict | None:
+    """Return how many times this same email was already scanned and the last result, or None if this is the first."""
+    with Session(engine) as session:
+        same_email = Scan.file_hash == file_hash
+        last = session.scalar(select(Scan).where(same_email).order_by(Scan.id.desc()).limit(1).options(defer(Scan.result)))
+        if last is None:
+            return None
+        count = session.scalar(select(func.count()).select_from(Scan).where(same_email))
+        return {"count": count, "score": last.score, "verdict": last.verdict}
 
 
 def save_scan(engine, result: dict, file_hash: str) -> dict:
@@ -159,17 +168,20 @@ def create_app(database: str | Engine | None = None, network: bool = True, login
     def scan():
         """Check an uploaded email and save the result."""
         raw = read_upload()
-        file_hash = hashlib.sha256(raw).hexdigest()
+        # A pasted email has other line ends than the same email in a file.
+        file_hash = hashlib.sha256(raw.replace(b"\r\n", b"\n").strip()).hexdigest()
         # Each database call opens and closes its own session, so none is held while the detector uses the network.
         result = analyze(raw, network=network, flagged_before=lambda address: was_flagged(history(), address, file_hash))
-        return save_scan(history(), result.to_dict(), file_hash)
+        before = scanned_before(history(), file_hash)
+        return save_scan(history(), {**result.to_dict(), "scanned_before": before}, file_hash)
 
     @app.get("/api/scans")
     def scans():
         """List the newest scans."""
         with Session(history()) as session:
             return jsonify([scan.summary() for scan in
-                            session.scalars(select(Scan).order_by(Scan.id.desc()).limit(LISTED_SCANS))])
+                            session.scalars(select(Scan).order_by(Scan.id.desc()).limit(LISTED_SCANS)
+                                                                    .options(defer(Scan.result)))])
 
     @app.get("/api/scans/<int(max=2147483647):scan_id>")  # the largest id that a database can hold
     def one_scan(scan_id):

@@ -6,63 +6,104 @@
 <title>Phishing email detector</title>
 <link rel="icon" href="data:,">
 <style>
+:root { color-scheme: light; --page: #f3f5f8; --box: #fff; --field: #f8fafc; --hover: #eaf2fa; --line: #e1e6ec;
+        --field-line: #8593a1; --text: #17212b; --muted: #5a6875; --accent: #1f5f99; --button: #1f5f99;
+        --button-hover: #184b7a; --good: #2c7a4b; --warning: #a35c00; --bad: #b3261e; --advice: #fdf3e1; }
 * { box-sizing: border-box; min-width: 0; }
-body { margin: 0 auto; max-width: 1100px; padding: 24px 16px; background: #f4f6f8; color: #1c2733;
-       font: 16px/1.5 "Segoe UI", Arial, sans-serif; overflow-wrap: anywhere; }
-h1 { margin: 0 0 16px; font-size: 24px; }
-h2 { margin: 0 0 8px; font-size: 18px; }
+[hidden] { display: none !important; }
+body { margin: 0 auto; max-width: 1080px; padding: 40px 20px; background: var(--page); color: var(--text);
+       font: 16px/1.5 "Segoe UI", system-ui, sans-serif; overflow-wrap: anywhere; }
+h1 { margin: 0 0 28px; font-size: 30px; text-align: center; font-weight: 650; letter-spacing: -0.02em; }
+h2 { margin: 0; font-size: 18px; font-weight: 650; }
 p { margin: 0; }
-.columns { display: grid; grid-template: "history main" / 3fr 7fr; gap: 16px; align-items: start; }
-main { grid-area: main; display: grid; gap: 16px; }
-aside { grid-area: history; }
-.box { background: #fff; border: 1px solid #d5dce3; border-radius: 8px; padding: 16px; }
-.muted { color: #5a6875; font-size: 14px; }
+.columns { display: grid; grid-template: "history main" / 280px 1fr; gap: 20px; }
+main { grid-area: main; display: grid; grid-template-rows: auto 1fr; gap: 20px; }
+aside { grid-area: history; display: flex; flex-direction: column; }
+.box { background: var(--box); border: 1px solid var(--line); border-radius: 14px; padding: 20px;
+       box-shadow: 0 6px 20px #0000001a; }
+.muted { color: var(--muted); font-size: 14px; }
+.short { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* The button and the file field */
-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; justify-content: space-between; }
-label { font-weight: 600; }
-input { display: block; margin-top: 8px; max-width: 100%; font: inherit; font-weight: 400; }
+/* The forms */
+form { display: grid; gap: 14px; }
+input, textarea { display: block; width: 100%; padding: 10px 12px; border: 1px solid var(--field-line); border-radius: 10px;
+                  background: var(--field); color: inherit; font: inherit; }
+textarea { height: 140px; resize: vertical;
+           unicode-bidi: plaintext; }  /* Hebrew starts on the right. dir="auto" is very slow for a long text */
+::placeholder { color: var(--muted); opacity: 1; }
 button { font: inherit; cursor: pointer; }
-form button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 6px; background: #1f5f99; color: #fff;
-              font-weight: 600; }
-button:disabled { background: #5a6875; cursor: wait; }
-:focus-visible { outline: 3px solid #1f5f99; outline-offset: 2px; }
+form button { justify-self: end; min-height: 44px; padding: 8px 32px; border: 0; border-radius: 10px;
+              background: var(--button); color: #fff; font-weight: 600; transition: background 0.15s; }
+form button:hover { background: var(--button-hover); }
+form button:disabled { opacity: 0.6; cursor: wait; }
+:focus-visible, .drop:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+#login { max-width: 360px; margin: 0 auto; }
+#login label { font-weight: 600; }
+#login input { margin-top: 6px; font-weight: 400; }
+
+/* The place to choose a file or drop one. The browser's own file field is there, but it cannot be seen */
+.drop { position: relative; display: flex; gap: 14px; align-items: center; padding: 18px; border: 2px dashed var(--field-line); border-radius: 10px;
+        background: var(--field); cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+.drop:hover, .dropping .drop { border-color: var(--accent); background: var(--hover); }
+.drop input { position: absolute; width: 1px; height: 1px; padding: 0; opacity: 0; }
+.choose { flex: none; padding: 7px 16px; border: 1px solid var(--accent); border-radius: 8px; color: var(--accent);
+          font-weight: 600; }
 
 /* The result */
-.top { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; }
-.score { font-size: 40px; font-weight: 700; line-height: 1; }
-.score small { font-size: 16px; }
-.top h2 { margin: 0; }
-.good { color: #2c7a4b; }
-.warning { color: #a35c00; }
-.bad { color: #b3261e; }
-ul { margin: 12px 0 0; padding: 0; list-style: none; }
-.reason { display: flex; gap: 12px; padding: 8px 0; border-top: 1px solid #e7ebef; }
+.top { display: flex; gap: 18px; align-items: center; margin-bottom: 16px; }
+.score { font-size: 44px; font-weight: 700; line-height: 1; letter-spacing: -0.03em; }
+.score small { font-size: 16px; font-weight: 600; letter-spacing: 0; }
+.good { color: var(--good); }
+.warning { color: var(--warning); }
+.bad { color: var(--bad); }
+ul { margin: 16px 0 0; padding: 0; list-style: none; }
+.reason { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .points { flex: 0 0 36px; font-weight: 700; }
-.advice { margin: 12px 0; padding: 12px; border-radius: 6px; background: #fdf3e1; }
+.advice { margin: 12px 0; padding: 14px; border-radius: 10px; background: var(--advice); }
+
+.before { margin-top: 12px; }
+summary { width: max-content; margin-top: 12px; color: var(--accent); font-weight: 600; cursor: pointer; }
+.message { max-height: 420px; margin-top: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 10px;
+           background: var(--field); overflow-y: auto; white-space: pre-wrap; }
 
 /* The history */
-.scan { display: flex; gap: 12px; align-items: center; width: 100%; padding: 8px; border: 0;
-        border-top: 1px solid #e7ebef; background: none; color: inherit; text-align: left; }
-.scan:hover, .scan[aria-current="true"] { background: #e9f0f7; }
-.badge { flex: 0 0 40px; border-radius: 5px; color: #fff; font-weight: 700; text-align: center; }
+/* As tall as the boxes beside it. A long list scrolls inside. */
+#history { flex: 1 1 0; min-height: 260px; margin: 12px -8px 0; padding: 4px; overflow-y: auto;
+           scrollbar-width: thin; scrollbar-color: var(--field-line) transparent; }
+#history[inert] { opacity: 0.5; }
+.scan { display: flex; gap: 12px; align-items: center; width: 100%; padding: 8px; border: 0; border-radius: 10px;
+        background: none; color: inherit; text-align: left; }
+.scan:hover, .scan[aria-current="true"] { background: var(--hover); }
+.badge { flex: 0 0 42px; padding: 5px 0; border-radius: 8px; color: #fff; font-weight: 700; text-align: center; }
 .badge.good { background: #2c7a4b; }
 .badge.warning { background: #a35c00; }
 .badge.bad { background: #b3261e; }
-#history[inert] { opacity: 0.5; }
-.subject { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who { display: block; font-weight: 600; }
 
-@media (max-width: 700px) { .columns { grid-template: "main" "history" / 1fr; } }
+@media (max-width: 760px) {
+  body { padding: 24px 16px; }
+  .columns { grid-template: "main" "history" / 1fr; }
+}
 </style>
 </head>
 <body>
 <h1>Phishing email detector</h1>
-<div class="columns">
+<form id="login" class="box" hidden>
+  <label>Username <input id="username" autocomplete="username" required></label>
+  <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+  <button>Log in</button>
+  <p id="loginProblem" class="bad" role="alert"></p>
+</form>
+<div id="site" class="columns" hidden>
   <main>
     <form id="form" class="box">
-      <label>Choose an email file (.eml or .txt, up to 10MB)
-        <input type="file" id="file" accept=".eml,.txt" required>
+      <label class="drop">
+        <input type="file" id="file" accept=".eml,.txt">
+        <span class="choose">Choose file</span>
+        <span id="file-name" class="muted short"></span>
       </label>
+      <textarea id="text" aria-label="Text of the email" spellcheck="false"
+                placeholder="Or paste an email here. Best from Gmail: More > Show original > Copy"></textarea>
       <button id="button">Scan</button>
     </form>
     <section id="result" class="box" aria-live="polite">
@@ -78,14 +119,27 @@ ul { margin: 12px 0 0; padding: 0; list-style: none; }
 <script>
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const NO_ANSWER = "No answer from the server. Check that it is running, then try again.";
+const PROBLEMS = {  // answers of API Gateway, which stands before the server on AWS
+  413: "The file is larger than 10MB.",
+  429: "Too many requests in a short time. Wait a few seconds.",
+  504: "The scan took too long. The result may still appear in the history.",
+};
+const SITE = location.pathname.replace(/\/*$/, "/");  // on AWS the page is not at "/" but at "/v1/"
 const COLORS = { "Likely phishing": "bad", "Suspicious, worth checking": "warning" };
 const form = document.getElementById("form");
 const fileField = document.getElementById("file");
+const fileName = document.getElementById("file-name");
 const button = document.getElementById("button");
+const textField = document.getElementById("text");
 const resultBox = document.getElementById("result");
 const historyBox = document.getElementById("history");
+const loginForm = document.getElementById("login");
+const loginProblem = document.getElementById("loginProblem");
+let login = null;  // kept only until the page is closed
 let lastRequest = 0;  // a slow answer to an older request must not replace a newer result
 let shownScan = null;
+let newScan = null;  // the scan that was just made is not an earlier one yet
+let scans = [];
 
 // Create an element. Text is always added as plain text, so code inside an email cannot run here.
 function create(tag, className, ...content) {
@@ -111,13 +165,30 @@ function colorOf(scan) {
 async function ask(address, options) {
   let response, answer;
   try {
-    response = await fetch(address, options);
+    response = await fetch(SITE + address, { ...options, headers: login ? { Authorization: login } : {} });
     answer = await response.json();
   } catch {
     throw new Error(NO_ANSWER);
   }
-  if (!response.ok) throw new Error(answer.error);
+  if (response.status === 401) {
+    const problem = login ? "The username or the password is wrong." : "";
+    showLogin();
+    throw new Error(problem);
+  }
+  if (!response.ok) throw new Error(answer.error || PROBLEMS[response.status] || NO_ANSWER);
   return answer;
+}
+
+// Show the login form instead of the site. A server on your own computer has no password, so it never gets here.
+function showLogin() {
+  document.getElementById("site").hidden = true;
+  loginForm.hidden = false;
+  login = null;
+}
+
+function beforeText({ count, score, verdict }) {
+  const times = count === 1 ? "once" : `${count} times`;
+  return `This email was scanned ${times} before. Last result: ${score}/100, ${verdict}.`;
 }
 
 function showResult(scan) {
@@ -132,6 +203,8 @@ function showResult(scan) {
   resultBox.replaceChildren(top,
     emailText("p", "", scan.subject || "(no subject)"),
     emailText("p", "muted", scan.sender || "(no sender)"),
+    ...(scan.body ? [create("details", "", create("summary", "", "Show the email"), emailText("div", "message", scan.body))] : []),
+    ...(scan.scanned_before ? [create("p", "before", beforeText(scan.scanned_before))] : []),
     create("ul", "", ...reasons),
     create("p", "advice", create("strong", "", "What to do: "), scan.advice));
   if (scan.not_checked.length) {
@@ -168,48 +241,128 @@ async function show(message, address, options) {
   }
 }
 
+// Return a short name for a scan: the sender's name, or the address if there is no name.
+function senderOf(scan) {
+  return scan.sender.replace(/\s*<[^<>]*>$/, "") || scan.sender || "Unknown sender";
+}
+
 function historyRow(scan) {
-  const time = new Date(scan.created_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+  const time = new Date(scan.created_at).toLocaleString("en-GB",
+    { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const row = create("button", "scan",
     create("span", `badge ${colorOf(scan)}`, scan.score),
-    create("span", "", emailText("span", "subject", scan.subject || "(no subject)"), create("span", "muted", time)));
+    create("span", "", emailText("span", "who short", senderOf(scan)), create("span", "muted", time)));
   row.dataset.id = scan.id;
-  row.title = scan.verdict;
+  row.title = `${scan.verdict}: ${scan.subject || "(no subject)"}`;
   row.addEventListener("click", () => {
-    show("Opening...", `/api/scans/${scan.id}`);
+    newScan = null;
+    showHistory();
+    show("Opening...", `api/scans/${scan.id}`);
     resultBox.scrollIntoView({ block: "nearest" });  // in a long history the result can be off the screen
   });
   return row;
 }
 
+function showHistory() {
+  const rows = scans.filter(scan => scan.id !== newScan).map(historyRow);
+  historyBox.replaceChildren(...rows);
+  if (!rows.length) historyBox.append(create("p", "muted", "No earlier scans."));
+  markShownScan();
+}
+
 async function loadHistory() {
   try {
-    const scans = await ask("/api/scans");
-    historyBox.replaceChildren(...scans.map(historyRow));
-    if (!scans.length) historyBox.append(create("p", "muted", "No scans yet."));
-    markShownScan();
+    scans = await ask("api/scans");
+    loginForm.hidden = true;
+    showHistory();
   } catch (error) {
     historyBox.replaceChildren(create("p", "bad", error.message));
     historyBox.firstChild.role = "alert";
+    loginProblem.textContent = error.message;
   }
+  document.getElementById("site").hidden = !loginForm.hidden;
 }
 
+loginForm.addEventListener("submit", event => {
+  event.preventDefault();
+  const text = `${document.getElementById("username").value}:${document.getElementById("password").value}`;
+  login = `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}`;
+  loadHistory();
+});
+
+// Return why a file cannot be scanned, or nothing.
+function problemOf(file) {
+  if (!file) return "Choose a file, drop one, or paste the text of an email.";
+  if (!/\.(eml|txt)$/i.test(file.name)) return "Only .eml and .txt files can be scanned.";
+  if (file.size > MAX_FILE_SIZE) return "The file is larger than 10MB.";
+}
+
+// Scan the file or the pasted text. Only one of them is there, because each one clears the other.
 form.addEventListener("submit", async event => {
   event.preventDefault();
-  const file = fileField.files[0];
-  if (file.size > MAX_FILE_SIZE) {
-    showMessage("The file is larger than 10MB.", "bad");
+  const isText = textField.value.trim();
+  const file = isText ? new File([textField.value], "pasted.txt") : fileField.files[0];  // the server always gets a file
+  const problem = problemOf(file);
+  if (problem) {
+    showMessage(problem, "bad");
     return;
   }
   const body = new FormData();
   body.append("email", file);
   button.disabled = historyBox.inert = true;  // opening an earlier scan now would hide the outcome of this one
-  await show("Scanning...", "/api/scan", { method: "POST", body });
+  await show("Scanning...", "api/scan", { method: "POST", body });
+  newScan = shownScan;
   button.disabled = historyBox.inert = false;
-  button.focus({ preventScroll: true });  // the browser drops the focus from a disabled button
+  // The browser drops the focus from a disabled button. Someone who is already typing keeps it.
+  if (document.activeElement !== textField) button.focus({ preventScroll: true });
   loadHistory();
 });
 
+function showFileName() {
+  fileName.textContent = fileField.files[0]?.name || "or drop an .eml or .txt file here, up to 10MB";
+}
+
+fileField.addEventListener("change", () => {
+  textField.value = "";
+  showFileName();
+});
+textField.addEventListener("input", () => {
+  fileField.value = "";
+  showFileName();
+});
+
+// "dragover" comes again and again while something is dragged over the page, and "drop" when it is released.
+function handleDrag(event) {
+  const isFile = event.dataTransfer.types.includes("Files");
+  const isInBox = form.contains(event.target);
+  if (!isFile && (!isInBox || event.target === textField)) return;  // text can be dragged into the text box
+  event.preventDefault();  // otherwise the browser leaves the page and opens the file
+  const canDrop = isInBox && !button.disabled;
+  event.dataTransfer.dropEffect = canDrop ? "copy" : "none";
+  form.classList.toggle("dropping", canDrop && isFile && event.type === "dragover");
+  if (canDrop && event.type === "drop") chooseDropped(event.dataTransfer.files);
+}
+
+// A dropped file is the same as a chosen file: it waits for the button.
+function chooseDropped(files) {
+  const problem = files.length > 1 ? "Drop one file at a time." : problemOf(files[0]);
+  if (problem) {
+    showMessage(problem, "bad");
+    return;
+  }
+  fileField.files = files;
+  textField.value = "";
+  showFileName();
+  button.focus();
+}
+
+window.addEventListener("dragover", handleDrag);
+window.addEventListener("drop", handleDrag);
+window.addEventListener("dragleave", event => {
+  if (!event.relatedTarget) form.classList.remove("dropping");  // the drag left the window
+});
+
+showFileName();
 loadHistory();
 </script>
 </body>

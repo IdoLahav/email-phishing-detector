@@ -41,5 +41,11 @@ resource "aws_route" "way_out" {
 }
 
 output "site_url" {
-  value = "https://${aws_lb.main.dns_name}"
+  description = "The site, with a trusted certificate. Also the SITE of the Gmail add-on."
+  value       = "${aws_api_gateway_stage.main.invoke_url}/"
+}
+
+output "balancer_url" {
+  description = "The same site directly at the load balancer. The browser warns about our own certificate."
+  value       = "https://${aws_lb.main.dns_name}"
 }

@@ -33,6 +33,7 @@ HIDING_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|(?:font-s
 MIN_SPLIT_WORDS = 3  # fewer than this can be an accident
 HIDDEN_LEVELS = 3  # how many levels of hidden text inside hidden text are tried, besides the deepest one
 BETWEEN_VERSIONS = "\n" + "x " * 10  # keeps the words of two versions too far apart to form a phrase together
+LINE_BREAK = "\u2028"  # where a tag starts a new line. The checks read it as a space
 # Tags that cannot contain text, so hiding them hides nothing.
 EMPTY_TAGS = {"area", "base", "basefont", "bgsound", "br", "col", "embed", "hr", "image", "img", "input", "keygen",
               "link", "meta", "param", "source", "track", "wbr"}
@@ -69,7 +70,8 @@ class Email:
     sender_address: str
     reply_to: str
     subject: str
-    text: str
+    text: str  # everything that the checks read, also what is hidden
+    shown: str  # what a reader sees, with line breaks
     links: list[Link]
     attachments: list[Attachment]
     auth_results: str
@@ -113,7 +115,7 @@ class HtmlReader(HTMLParser):
         elif tag == "base" and not self.base and make_link(attrs.get("href") or ""):
             self.base = attrs["href"]
         elif tag in BLOCK_TAGS:
-            self.handle_data(" ")
+            self.handle_data(LINE_BREAK)
 
     def handle_startendtag(self, tag, attrs):
         """Read "<span/>" like a browser does: as a tag that stays open."""
@@ -128,7 +130,7 @@ class HtmlReader(HTMLParser):
         elif tag == "a":
             self.end_link()
         elif tag in BLOCK_TAGS:
-            self.handle_data(" ")
+            self.handle_data(LINE_BREAK)
         self.close_tag(tag)
 
     def handle_data(self, data):
@@ -194,6 +196,18 @@ def read_versions(pieces: list[str], levels: list[int]) -> tuple[list[str], int]
         versions.append(text)
         most_split = max(most_split, split_count)
     return list(dict.fromkeys(versions)), most_split
+
+
+def shown_text(reader: HtmlReader, levels: list[int]) -> str:
+    """Return the text of an HTML page as a reader sees it, with the site that each link opens after its text."""
+    sites = {end: make_html_link(href, reader.base) for href, start, end in reader.anchors if end and end > start}
+    lines = []
+    for number, (piece, level) in enumerate(zip(reader.pieces, levels), start=1):
+        if not level:
+            lines.append("\n" if piece == LINE_BREAK else re.sub(r"\s+", " ", piece))
+            if sites.get(number):
+                lines.append(f" [{sites[number].host}] ")
+    return "".join(lines)
 
 
 def split_url(url: str) -> SplitResult | None:
@@ -266,8 +280,8 @@ def links_in_text(text: str) -> list[Link]:
     return [link for link in links if link]
 
 
-def read_html(html: str) -> tuple[str, list[Link], bool]:
-    """Return the text and the links of an HTML page, and whether hidden text splits its words."""
+def read_html(html: str) -> tuple[str, str, list[Link], bool]:
+    """Return the text of an HTML page for the checks and for a reader, its links, and whether hidden text splits its words."""
     reader = HtmlReader()
     # "<![" can crash HTMLParser. With a space it is read as a comment, like a browser does.
     reader.feed(html.replace("<![", "<! ["))
@@ -282,7 +296,7 @@ def read_html(html: str) -> tuple[str, list[Link], bool]:
     links = [link for link in links if link]
     links += links_in_text("".join(reader.text_outside_links))
     versions, split_count = read_versions(reader.pieces, levels)
-    return BETWEEN_VERSIONS.join(versions), links, split_count >= MIN_SPLIT_WORDS
+    return BETWEEN_VERSIONS.join(versions), shown_text(reader, levels), links, split_count >= MIN_SPLIT_WORDS
 
 
 def decode_part(part) -> str:
@@ -358,8 +372,9 @@ def all_parts(messages: list[SafeMessage], max_attached: int) -> Iterator[SafeMe
                 waiting += open_email(raw)
 
 
-def read_parts(messages: list[SafeMessage], max_attached: int) -> tuple[str, list[Link], list[Attachment], bool]:
-    """Collect text, links and attachments from all parts, and whether hidden text splits words."""
+def read_parts(messages: list[SafeMessage], max_attached: int) -> tuple[str, str, list[Link], list[Attachment], bool]:
+    """Collect the text for the checks and for a reader, links and attachments, and whether hidden text splits words."""
+    pages, plain_texts = [], []
     texts, links, attachments, has_split_words = [], [], [], False
     for part in all_parts(messages, max_attached):
         if part.is_multipart():  # a container: walk() visits what is inside it
@@ -373,13 +388,16 @@ def read_parts(messages: list[SafeMessage], max_attached: int) -> tuple[str, lis
             continue
         content = decode_part(part)
         if part.get_content_type() == "text/html":
-            text, found, is_split = read_html(content)
+            text, page, found, is_split = read_html(content)
+            pages.append(page)
             has_split_words = has_split_words or is_split
         else:
             text, found = content, links_in_text(content)
+            plain_texts.append(content)
         texts.append(text)
         links += found
-    return "\n".join(texts), links, attachments, has_split_words
+    shown = "\n".join(pages if "".join(pages).strip() else plain_texts)  # like mail programs, which prefer the HTML
+    return "\n".join(texts), shown, links, attachments, has_split_words
 
 
 def read_mailing_list(message) -> str:
@@ -391,10 +409,11 @@ def read_mailing_list(message) -> str:
 
 def body_only_email(raw: bytes) -> Email:
     """Treat a file without the headers of an email as the text of a message."""
-    text = raw.decode("utf-8", errors="replace")
+    text = shown = raw.decode("utf-8", errors="replace")
     if "\ufffd" in text:  # perhaps the older encoding of Hebrew text files on Windows, so both readings are checked
-        text += BETWEEN_VERSIONS + raw.decode("windows-1255", errors="replace")
-    return Email(False, "", "", "", "", text, links_in_text(text), [], "")
+        shown = raw.decode("windows-1255", errors="replace")
+        text += BETWEEN_VERSIONS + shown
+    return Email(False, "", "", "", "", text, shown, links_in_text(text), [], "")
 
 
 def has_email_headers(message) -> bool:
@@ -418,7 +437,7 @@ def parse_email(raw: bytes) -> Email:
         message = messages[-1]
         if not has_email_headers(message):
             return body_only_email(raw)
-        text, links, attachments, has_split_words = read_parts(messages, MAX_ATTACHED_SHARE * len(raw))
+        text, shown, links, attachments, has_split_words = read_parts(messages, MAX_ATTACHED_SHARE * len(raw))
     except RecursionError:
         raise InvalidEmail(TOO_NESTED)
     sender_name, sender_address = read_sender(message.get("From", ""))
@@ -429,6 +448,7 @@ def parse_email(raw: bytes) -> Email:
         reply_to=read_addresses(message.get("Reply-To", "")),
         subject=decode_words(message.get("Subject", "")),
         text=text,
+        shown=shown,
         links=links,
         attachments=attachments,
         auth_results=message.get("Authentication-Results", ""),

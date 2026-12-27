@@ -17,7 +17,7 @@ from sqlalchemy import Engine, create_engine
 from app import Login, create_app
 from detector import sender
 
-SETTINGS = ("SITE_URL", "APP_SECRET_ID", "DATABASE_SECRET_ID", "DATABASE_HOST", "CACHE_HOST", "AWS_REGION")
+SETTINGS = ("APP_SECRET_ID", "DATABASE_SECRET_ID", "DATABASE_HOST", "CACHE_HOST", "AWS_REGION")
 SECRET_ERRORS = (BotoCoreError, ClientError, ValueError, KeyError, TypeError)
 DAY = 86_400  # seconds
 CACHE_SECONDS = 0.3  # the cache is there to save time, so a slow one is skipped
@@ -109,11 +109,11 @@ def connect_cache(host: str) -> DomainDates:
                                    socket_connect_timeout=CACHE_SECONDS, retry=Retry(NoBackoff(), 0)))
 
 
-def read_login(secrets, secret_id: str, site: str) -> Login:
+def read_login(secrets, secret_id: str) -> Login:
     """Return who may use the site. An error here stops the server, so it never runs without a password."""
     try:
         secret = read_secret(secrets, secret_id)
-        login = Login(secret["username"], secret["password"], secret["api_key"], site)
+        login = Login(secret["username"], secret["password"], secret["api_key"])
     except SECRET_ERRORS as error:
         raise RuntimeError(f"Cannot read the secret in APP_SECRET_ID: {type(error).__name__}") from None
     if not (login.username and login.password and login.api_key):
@@ -128,7 +128,7 @@ def create_cloud_app() -> Flask:
     if missing:
         raise RuntimeError(f"These settings are missing: {', '.join(missing)}")
     secrets = open_secrets(settings["AWS_REGION"])
-    login = read_login(secrets, settings["APP_SECRET_ID"], settings["SITE_URL"])
+    login = read_login(secrets, settings["APP_SECRET_ID"])
     sender.shared_dates = connect_cache(settings["CACHE_HOST"])
     database = connect_database(secrets, settings["DATABASE_SECRET_ID"], settings["DATABASE_HOST"])
     return create_app(database, login=login)

@@ -56,7 +56,7 @@ Wants=network-online.target
 User=detector
 WorkingDirectory=/opt/detector
 Environment=PYTHONUNBUFFERED=1 TLDEXTRACT_CACHE=/tmp/tldextract AWS_REGION=eu-north-1
-Environment=SITE_URL=${site_url} APP_SECRET_ID=${app_secret_id} DATABASE_SECRET_ID=${database_secret_id}
+Environment=APP_SECRET_ID=${app_secret_id} DATABASE_SECRET_ID=${database_secret_id}
 Environment=DATABASE_HOST=${database_host} CACHE_HOST=${cache_host}
 ExecStart=/opt/detector/venv/bin/gunicorn "cloud:create_cloud_app()" --bind 0.0.0.0:8000 --workers 2 --threads 4 \
   --keep-alive 80 --timeout 60 --no-control-socket --access-logfile /var/log/detector/access.log \

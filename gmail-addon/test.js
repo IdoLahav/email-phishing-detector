@@ -57,7 +57,7 @@ function run({ call = "checkEmail", settings = SETTINGS, raw = "From: a@b.com\r\
 
 test("opening an email shows a button and sends nothing", () => {
   const { text, requests } = run({ call: "onEmailOpen", gmailFails: true });
-  assert.match(text, /Check this email/);
+  assert.match(text, /Scan this email/);
   assert.strictEqual(requests.length, 0);
 });
 
@@ -81,6 +81,15 @@ test("an email without signs is not called safe", () => {
   const { text } = run({ body: JSON.stringify(scan) });
   assert.match(text, /No suspicious signs were found/);
   assert.doesNotMatch(text, /Not checked|Looks like|null/);
+});
+
+test("an email that was scanned before is recognized, in the same words as on the site", () => {
+  const again = count => run({ body: JSON.stringify({ ...SCAN, scanned_before: { count, score: 0, verdict: "No significant suspicion found" } }) }).text;
+  assert.match(again(1), /This email was scanned once before\. Last result: 0\/100, No significant suspicion found\./);
+  assert.match(again(3), /scanned 3 times before/);
+  assert.doesNotMatch(run().text, /before/);
+  const page = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  assert.ok(page.includes("This email was scanned ${times} before. Last result: ${score}/100, ${verdict}."));
 });
 
 test("code inside an email is shown as text", () => {

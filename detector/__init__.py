@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 
 from detector import sender
 from detector.attachments import check_attachments
-from detector.headers import one_line
+from detector.headers import one_line, readable_body
 from detector.links import check_links
 from detector.parsing import Email, parse_email
 from detector.scoring import Signal, advice_for, name_attack, score_signals, verdict_for
@@ -32,6 +32,7 @@ class Result:
     sender: str
     sender_address: str
     subject: str
+    body: str  # the message as a reader sees it
 
     def to_dict(self) -> dict:
         """Return the result as simple values that can be saved or sent to a web page."""
@@ -92,4 +93,5 @@ def analyze(raw: bytes, network: bool = True, flagged_before: Callable[[str], bo
     attack = name_attack(signals)
     shown_sender = f"{email.sender_name} <{email.sender_address}>" if email.sender_name else email.sender_address
     return Result(score, verdict_for(score), attack, advice_for(score, attack), counted, not_checked,
-                  one_line(shown_sender), one_line(email.sender_address.lower()), one_line(email.subject))
+                  one_line(shown_sender), one_line(email.sender_address.lower()), one_line(email.subject),
+                  readable_body(email.shown))

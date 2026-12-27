@@ -10,6 +10,7 @@ from urllib.parse import unquote_to_bytes
 
 MAX_HEADER_LENGTH = 100_000  # an email with a longer header is refused
 MAX_SHOWN_LENGTH = 200
+MAX_BODY_LENGTH = 20_000
 # Characters that browsers skip in a host name although they are not format characters.
 SKIPPED_MARKS = {"\u034f", "\u180b", "\u180c", "\u180d", "\u180f",
                  *map(chr, range(0xfe00, 0xfe10)), *map(chr, range(0xe0100, 0xe01f0))}
@@ -90,6 +91,13 @@ def printable(text: str) -> str:
 def one_line(text: str) -> str:
     """Prepare a text from the email to be shown and saved: one line, printable and not too long."""
     return shorten(clean_spaces(printable(text)), MAX_SHOWN_LENGTH)
+
+
+def readable_body(text: str) -> str:
+    """Prepare the message of an email to be shown and saved: printable, without big gaps and not too long."""
+    lines = [clean_spaces(printable(line)) for line in remove_invisible(text[:MAX_BODY_LENGTH]).splitlines()]
+    body = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return f"{body}\n\n[The rest is not shown.]" if len(text) > MAX_BODY_LENGTH else body
 
 
 def remove_invisible(text: str) -> str:

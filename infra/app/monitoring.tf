@@ -7,21 +7,21 @@ locals {
   # One row for each question of the assignment. A chart is a title, how to add up its values, and its metrics.
   charts = [
     [
-      { title = "1. Are the servers healthy?", stat = "Minimum", metrics = [
+      { title = "Are the servers healthy?", stat = "Minimum", metrics = [
         concat(["AWS/ApplicationELB", "HealthyHostCount"], local.servers, [{ label = "healthy", color = "#2ca02c" }]),
         concat(["AWS/ApplicationELB", "UnHealthyHostCount"], local.servers, [{ label = "unhealthy", color = "#d62728", stat = "Maximum" }]),
       ] },
     ],
     [
-      { title = "2. CPU of each server, %", stat = "Average", metrics = [[{ expression = "SEARCH('{AWS/EC2,InstanceId} MetricName=\"CPUUtilization\"', 'Average', 60)" }]] },
+      { title = "CPU of each server, %", stat = "Average", metrics = [[{ expression = "SEARCH('{AWS/EC2,InstanceId} MetricName=\"CPUUtilization\"', 'Average', 60)" }]] },
       { title = "Memory of each server, %", stat = "Average", metrics = [[{ expression = "SEARCH('{CWAgent,InstanceId} MetricName=\"mem_used_percent\"', 'Average', 60)" }]] },
       { title = "Disk of each server, %", stat = "Average", metrics = [[{ expression = "SEARCH('{CWAgent,InstanceId,fstype,path} MetricName=\"disk_used_percent\"', 'Average', 60)" }]] },
     ],
     [
-      { title = "3. How many requests reach the servers?", stat = "Sum", metrics = [concat(["AWS/ApplicationELB", "RequestCount"], local.balancer)] },
+      { title = "How many requests reach the servers?", stat = "Sum", metrics = [concat(["AWS/ApplicationELB", "RequestCount"], local.balancer)] },
     ],
     [
-      { title = "4. Do they succeed or fail?", stat = "Sum", metrics = [
+      { title = "Do they succeed or fail?", stat = "Sum", metrics = [
         concat(["AWS/ApplicationELB", "HTTPCode_Target_2XX_Count"], local.balancer, [{ label = "succeeded", color = "#2ca02c" }]),
         concat(["AWS/ApplicationELB", "HTTPCode_Target_4XX_Count"], local.balancer, [{ label = "refused (4xx)", color = "#ff7f0e" }]),
         concat(["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count"], local.balancer, [{ label = "app failed (5xx)", color = "#d62728" }]),
@@ -72,7 +72,7 @@ resource "aws_cloudwatch_dashboard" "main" {
       [
         {
           type       = "text", x = 0, y = 30, width = 6, height = 6
-          properties = { markdown = "### 5. Where are the logs?\n[Requests](${local.logs_page}access)\n\n[App and its errors](${local.logs_page}app)\n\n[Server installation](${local.logs_page}install)" }
+          properties = { markdown = "### Where are the logs?\n[Requests](${local.logs_page}access)\n\n[App and its errors](${local.logs_page}app)\n\n[Server installation](${local.logs_page}install)" }
         },
         {
           type = "log", x = 6, y = 30, width = 18, height = 6
