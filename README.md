@@ -154,6 +154,8 @@ Scans the open email from a side panel, with the same detector and the same hist
 
 ![The add-on's panel in Gmail](docs/screenshots/gmail.png)
 
+This is a test email. Its link went through Google's redirect service, so the panel shows google.com.
+
 It is a small Apps Script project in `gmail-addon/`. It can read only the email that is open, and only after a click. To
 install it:
 
