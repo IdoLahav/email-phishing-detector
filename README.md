@@ -172,20 +172,15 @@ Its tests run on Node 20 or newer: `node --test gmail-addon/test.js`.
 
 ## Limits and next steps
 
-This is a demo environment, kept small on purpose. For production I would change the following:
+This is a demo environment, kept small on purpose. These are its main limits, and what I would change for production:
 
 | Today | In production |
 |---|---|
-| One shared password and one history, which includes the text of scanned emails | Personal accounts with Cognito, a separate history for each user, and automatic deletion of old emails |
-| A self-signed certificate on the load balancer, with API Gateway in front | A domain with an ACM certificate on the load balancer, and no need for API Gateway |
-| A limit of 10 requests a second for everybody together | AWS WAF, with a limit for each visitor |
-| Plain HTTP between the load balancer and the servers, inside the private network | HTTPS all the way |
-| Always two servers | Auto Scaling by load |
-| One NAT Gateway. If its zone fails, new servers cannot be installed | One in each zone |
-| Servers download their packages when they start | A prebuilt machine image |
-| The application uses the main database user | A user with only the permissions it needs |
-| Terraform state on one computer | State in S3, encrypted and locked |
-| Everything is deleted with the environment | Deletion protection and a final backup |
+| One shared password and one history, which includes the text of scanned emails | Personal accounts, with a separate history for each user |
+| No domain, so the load balancer has a self-signed certificate and API Gateway stands in front | A domain with a trusted certificate on the load balancer, and no need for API Gateway |
+| One NAT Gateway. If its zone fails, the servers cannot reach the internet and new ones cannot be installed | One in each zone |
+| Always two servers | More servers when the site is busy |
+| Terraform state on one computer | State in shared storage (S3), encrypted and locked |
 
 The detector has limits of its own. It does not read QR codes, text inside images or links inside PDF files, and it knows
 wording only in English and Hebrew. Real password-reset and sign-in notices are often marked "worth checking". Attacks sent
