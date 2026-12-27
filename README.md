@@ -76,6 +76,7 @@ flowchart TB
         s1 & s2 -- "outbound only" --> nat[NAT Gateway]
     end
     s1 & s2 -. "logs and metrics" .-> cw[CloudWatch<br>dashboard and alarms]
+    cw -. "alarm emails" .-> owner([Owner])
 ```
 
 **Availability.** The servers are in two availability zones. The load balancer sends requests only to healthy ones, and Auto
